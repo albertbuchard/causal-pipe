@@ -58,12 +58,6 @@ def augment_residual_covariances_stepwise(
     import rpy2.robjects as ro
     from rpy2.robjects import pandas2ri
     from rpy2.robjects.conversion import localconverter
-    import rpy2.robjects.packages as rpackages
-
-    pandas2ri.activate()
-    if not rpackages.isinstalled("lavaan"):
-        utils = rpackages.importr("utils")
-        utils.install_packages("lavaan")
     ro.r("library(lavaan)")
 
     with localconverter(ro.default_converter + pandas2ri.converter):
@@ -96,14 +90,8 @@ def augment_residual_covariances_stepwise(
             "aic",
             "bic",
         ]:
-            try:
-                val = float(fm.rx2(key)[0])
-                if math.isnan(val):
-                    out[key] = None
-                else:
-                    out[key] = val
-            except LookupError:
-                out[key] = None
+            val = float(fm.rx2(key)[0]) if key in fm.names else None
+            out[key] = val if val is not None and math.isfinite(val) else None
         return out
 
     def robust_mi_col(df: pd.DataFrame) -> str:
@@ -130,7 +118,7 @@ def augment_residual_covariances_stepwise(
                 | ((fb["lhs"] == rhs) & (fb["rhs"] == lhs))
             ).any():
                 return False
-        if whitelist_pairs is not None and not whitelist_pairs.empty:
+        if whitelist_pairs is not None:
             wl = whitelist_pairs
             return (
                 ((wl["lhs"] == lhs) & (wl["rhs"] == rhs))
@@ -139,7 +127,16 @@ def augment_residual_covariances_stepwise(
         return True
 
     model_cur = model_string
-    fit = sem(model_cur, data=r_data, estimator=estimator, **{"std.lv": std_lv})
+    def fit_model(model):
+        fit = sem(model, data=r_data, estimator=estimator, **{
+            "std.lv": std_lv, "auto.cov.y": False, "auto.cov.lv.x": False,
+            "fixed.x": True, "conditional.x": False, "representation": "RAM",
+        })
+        if not bool(lav_inspect(fit, "converged")[0]):
+            raise RuntimeError("Residual covariance model did not converge")
+        return fit
+
+    fit = fit_model(model_cur)
     fit_init = get_fit(fit)
     fit_hist: List[Dict[str, Optional[float]]] = [fit_init]
     added: List[Dict[str, Any]] = []
@@ -203,10 +200,7 @@ def augment_residual_covariances_stepwise(
         add_line = f"{cand.lhs} ~~ {cand.rhs}"
         model_try = model_cur + "\n" + add_line
 
-        try:
-            fit_new = sem(model_try, data=r_data, estimator=estimator, **{"std.lv": std_lv})
-        except Exception:
-            break
+        fit_new = fit_model(model_try)
 
         fit_old = fit_init
         fit_new_m = get_fit(fit_new)
@@ -267,6 +261,8 @@ def augment_residual_covariances_stepwise(
     final_model_string = model_cur
 
     return {
+        "status": "added" if added else "none_selected",
+        "initial_model_string": model_string,
         "final_model_string": final_model_string,
         "fit_measures": fit_init,
         "initial_fit_measures": fit_hist[0],

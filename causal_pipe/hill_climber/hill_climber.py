@@ -2,6 +2,7 @@
 
 import warnings
 from collections import defaultdict
+from math import isfinite
 from typing import List, Tuple, Optional, Protocol, Set, Dict, Any
 
 from causallearn.graph.Edge import Edge
@@ -18,6 +19,7 @@ from causal_pipe.utilities.graph_utilities import (
 from causal_pipe.utilities.model_comparison_utilities import (
     NO_BETTER_MODEL,
     BETTER_MODEL_1,
+    BETTER_MODEL_2,
 )
 
 
@@ -207,8 +209,8 @@ class GraphHillClimber:
                                     best_group_score = next_neighbor_score_fn_output["score"]
                                     best_group_neighbor = next_neighbor
                                     has_winner = True
-                            elif is_better_model == NO_BETTER_MODEL:
-                                continue
+                            elif is_better_model == BETTER_MODEL_2:
+                                has_winner = True
                     if not has_winner:
                         # Consider undirected if no winner found
                         if edge_has_circle_endpoint(changed_edge):
@@ -232,6 +234,8 @@ class GraphHillClimber:
                         f"[{self.name}] The score function must return a dictionary with 'score' key."
                     )
 
+                if not isfinite(neighbor_score_fn_output["score"]):
+                    continue
                 is_better_model = neighbor_score_fn_output.get("is_better_model")
 
                 if is_better_model is not None:
@@ -240,7 +244,8 @@ class GraphHillClimber:
                             best_score = neighbor_score_fn_output["score"]
                             best_neighbor = neighbor
                     elif is_better_model == NO_BETTER_MODEL:
-                        if edge_has_circle_endpoint(changed_edge):
+                        if (edge_has_circle_endpoint(changed_edge)
+                                and neighbor_score_fn_output["score"] >= best_score):
                             best_neighbor = neighbor
                             best_score = neighbor_score_fn_output["score"]
 

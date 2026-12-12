@@ -18,7 +18,7 @@ def calculate_vif(df, covariates):
     return vif_df
 
 
-def check_vif(df, covariates, vif_threshold=10, drop_high_vif=True, should_plot=True):
+def check_vif(df, covariates, vif_threshold=10, drop_high_vif=True, should_plot=False):
     """
     Calculate Variance Inflation Factor (VIF) for a given set of covariates and explore multicollinearity in detail.
 
@@ -40,10 +40,13 @@ def check_vif(df, covariates, vif_threshold=10, drop_high_vif=True, should_plot=
     # Visualizing the correlation matrix using Seaborn heatmap
     if should_plot:
         print("\nCorrelation matrix:\n", correlation_matrix)
-        plt.figure(figsize=(20, 20))
-        sns.heatmap(correlation_matrix, annot=True, cmap="coolwarm", vmin=-1, vmax=1)
-        plt.title("Correlation Matrix")
-        plt.show()
+        fig = plt.figure(figsize=(10, 10))
+        try:
+            sns.heatmap(correlation_matrix, annot=True, cmap="coolwarm", vmin=-1, vmax=1)
+            plt.title("Correlation Matrix")
+            plt.show()
+        finally:
+            plt.close(fig)
 
     # Step 3: Iteratively drop variables with high VIF
     if drop_high_vif:

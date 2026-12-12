@@ -1,149 +1,80 @@
+# Quick start
 
-# Quick Start
+Start with complete continuous data. The example below uses the public API, writes results without opening windows, and raises if any pipeline stage fails. Install the package and Graphviz as described in [installation](installation.md). Only the SEM examples require lavaan.
 
-This guide will help you get started with **CausalPipe** by showing how to set up a basic causal analysis pipeline.
+## 1. Cross-sectional analysis
 
-## 1. Define Configuration
-
-First, define the configuration for your causal discovery pipeline using the `CausalPipeConfig` dataclass. You’ll specify variable types, preprocessing parameters, and methods for skeleton identification and edge orientation.
-
-```python
-from causal_pipe.pipe_config import (
-    DataPreprocessingParams,
-    CausalPipeConfig,
-    VariableTypes,
-    FASSkeletonMethod,
-    FCIOrientationMethod,
-    PearsonCausalEffectMethod,
-)
-
-from causal_pipe import CausalPipe
-
-preprocessor_params = DataPreprocessingParams(
-        cat_to_codes=False,
-        standardize=True,
-        filter_method="mi",
-        filter_threshold=0.1,
-        handling_missing="impute",
-        imputation_method="mice",
-        use_r_mice=True,
-        full_obs_cols=None,
-)
-
-# Define variable types
-variable_types = VariableTypes(
-    continuous=["age", "income"],
-    ordinal=["education_level"],
-    nominal=["gender", "diagnosis_1", "diagnosis_2"],
-)
-
-# Initialize the configuration
-config = CausalPipeConfig(
-    variable_types=variable_types,
-    preprocessing_params=preprocessor_params,
-    skeleton_method=FASSkeletonMethod(),
-    orientation_method=FCIOrientationMethod(),
-    causal_effect_methods=[PearsonCausalEffectMethod()],
-    study_name="causal_analysis",
-    output_path="./output",
-    show_plots=True,
-    verbose=True,
-)
-
-```
-
-CausalPipe also ships with a range of specialized classes for each
-stage of the pipeline. You can mix and match these to suit your
-analysis:
-
-- **Skeleton methods**: `FASSkeletonMethod`, `BCSLSkeletonMethod`
-- **Orientation methods**: `FCIOrientationMethod`,
-  `HillClimbingOrientationMethod`
-- **Causal effect methods**: `PearsonCausalEffectMethod`,
-  `SpearmanCausalEffectMethod`, `MICausalEffectMethod`,
-  `KCICausalEffectMethod`, `SEMCausalEffectMethod`,
-  `SEMClimbingCausalEffectMethod`, `PYSRCausalEffectMethod`,
-  `PYSRCausalEffectMethodHillClimbing`
-- **Mediation analysis**: `MediationAnalysisConfig`, `MediationSpec`,
-  `MediationTemporalLags`
-
-## 2. Initialize CausalPipe
-
-Initialize the CausalPipe toolkit by passing in the configuration:
+One row represents one independent observation. This example generates a driver, a mediator and an outcome. The graph is estimated without telling discovery their order.
 
 ```python
-from causal_pipe import CausalPipe
-
-# Initialize CausalPipe
-causal_pipe = CausalPipe(config)
-```
-
-## 3. Run the Causal Discovery Pipeline
-
-Now, you can run the pipeline on your data:
-
-```python
+import numpy as np
 import pandas as pd
+from causal_pipe import CausalPipe
+from causal_pipe.pipe_config import (
+    CausalPipeConfig, DataPreprocessingParams, FASSkeletonMethod,
+    PearsonCausalEffectMethod, VariableTypes,
+)
 
-# Load your dataset
-data = pd.read_csv("your_data.csv")
-
-# Run the causal discovery pipeline
-causal_pipe.run_pipeline(data)
+rng = np.random.default_rng(42)
+x = rng.normal(size=500)
+m = 0.8*x + rng.normal(size=500)
+data = pd.DataFrame({"x": x, "m": m, "y": 0.9*m + rng.normal(size=500)})
+config = CausalPipeConfig(
+    variable_types=VariableTypes(continuous=["x", "m", "y"]),
+    preprocessing_params=DataPreprocessingParams(handling_missing="drop", standardize=False),
+    skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz", n_jobs=1),
+    causal_effect_methods=[PearsonCausalEffectMethod()],
+    study_name="first_analysis", output_path="./output",
+    show_plots=False, save_plots=False, strict=True,
+)
+pipe = CausalPipe(config)
+pipe.run_pipeline(data)
+print(pipe.directed_graph)
+print(pd.DataFrame(pipe.causal_effects["pearson"], index=data.columns, columns=data.columns))
+print(pipe.output_path)
 ```
 
-## 4. Estimating Nonlinear Mechanisms with PySR
+A circle marks an unresolved endpoint. A retained pair's correlation is a conditional association, not a causal coefficient. For a pair, each endpoint is residualized on its own other parents and unresolved neighbors. In this example FCI leaves both links unresolved: for x and m the code correlates x with the residual of m regressed on y. The result is about 0.360, **not** the generating coefficient 0.8. Nonadjacent cells are masked to zero. Do not infer direction from the symmetric matrix. Set `save_plots=True` for PNGs. Use `filter_method="mutual_info"` for feature screening and `MICausalEffectMethod()` for graph-conditioned mutual information.
 
-`CausalPipe` can learn symbolic structural equations using
-[PySR](https://github.com/MilesCranmer/PySR). Enable it by adding the
-`pysr` causal effect method:
+## 2. Test the mediation hypothesis
 
-```python
-from causal_pipe.pipe_config import PYSRCausalEffectMethod
-
-config.causal_effect_methods = [
-    PYSRCausalEffectMethod(hc_orient_undirected_edges=True)
-]
-
-causal_pipe = CausalPipe(config)
-causal_pipe.run_pipeline(data)
-print(causal_pipe.causal_effects["pysr"]["structural_equations"])
-```
-
-## 5. Testing A Mediation Path
-
-Use mediation analysis when you want to test a specific path such as
-`x -> m -> y`. CausalPipe fits direct-only, full-mediation, and
-partial-mediation SEMs and classifies the result.
+Install R packages `lavaan` and `dplyr` before fitting. Reuse discovery from step 1 to keep the graph independent of the proposed path.
 
 ```python
 from causal_pipe.pipe_config import MediationAnalysisConfig, MediationSpec
 
-config.mediation_config = MediationAnalysisConfig(
-    specs=[
-        MediationSpec(
-            treatment="x",
-            mediators=["m"],
-            outcome="y",
-        )
-    ],
-    bootstrap_samples=1000,
+hypothesis = MediationAnalysisConfig(
+    specs=[MediationSpec(treatment="x", mediators=["m"], outcome="y")],
+    bootstrap_samples=1000, apply_background_knowledge=False,
 )
-
-causal_pipe = CausalPipe(config)
-causal_pipe.run_pipeline(data)
-mediation_results = causal_pipe.run_mediation_analysis()
-print(mediation_results["analyses"]["1_x_m_y"]["classification"])
+report = pipe.run_mediation_analysis(mediation_config=hypothesis)
+analysis = report["analyses"]["1_x_m_y"]
+print(analysis["effects"]["total_indirect_effect"])
+print(analysis["classification"], analysis["warnings"])
 ```
 
-For temporal data, combine mediation analysis with `TemporalConfig`; the
-mediation wrapper resolves original names to lagged nodes such as
-`x__lag2 -> m__lag1 -> y__t`.
+The generating indirect effect is 0.8 times 0.9 = 0.72 in raw units. Check the interval and candidate fits. A nonsignificant direct estimate is not proof of an exactly zero direct effect. See [mediation](mediation.md).
 
----
+## 3. Repeated measurements or a single series
 
-For more details on the API, see the [API Reference](api_reference.md).
+For a long-format dataframe `panel` containing `person, week, x, m, y`, use unique subject/time keys. For a single equally spaced series omit `id_col`.
 
-For single time series or repeated-measures panel data, use
-[`TemporalConfig`](temporal.md) to create lag-expanded graphs while preserving
-the same pipeline interface.
+```python
+from causal_pipe.pipe_config import TemporalConfig
+
+config.temporal_config = TemporalConfig(time_col="week", id_col="person", lags=[1, 2])
+config.study_name = "panel_analysis"
+panel_pipe = CausalPipe(config)
+panel_pipe.run_pipeline(panel)
+print(panel_pipe.temporal_metadata)
+panel_report = panel_pipe.run_mediation_analysis(mediation_config=hypothesis)
+print(panel_report["analyses"]["1_x_m_y"]["inference"])
+```
+
+This tests `x__lag2 -> m__lag1 -> y__t`. Inspect the [time-series guide](temporal.md) for autocorrelation, centering, gaps and resampling choices.
+
+## 4. Optional nonlinear estimation
+
+Install PySR and Julia separately. Start with the bounded, deterministic [PySR example](https://github.com/albertbuchard/causal-pipe/blob/master/examples/pysr_example.py). For optional orientation use `PYSRCausalEffectMethodHillClimbing(hc_max_iter=2, pysr_params={"parallelism": "serial"})` in a fresh config. Check held-out predictions and convergence before interpreting an equation.
+
+For method details see the [API reference](api_reference.md).

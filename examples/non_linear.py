@@ -50,7 +50,7 @@ def compare_non_linear_dataset(config: CausalPipeConfig):
 
     config.variable_types = VariableTypes(continuous=["Var0", "Var1", "Var2", "Var3"])
 
-    compare_pipelines(data, config=config)
+    return compare_pipelines(data, config=config, truth=true_graph)
 
 
 def create_true_causal_graph_non_linear() -> GeneralGraph:

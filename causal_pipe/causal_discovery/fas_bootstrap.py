@@ -11,6 +11,7 @@ from causallearn.utils.cit import CIT
 from causallearn.utils.FAS import fas
 from causallearn.graph.GeneralGraph import GeneralGraph
 
+from causal_pipe.temporal import sample_indices
 from causal_pipe.utilities.graph_utilities import get_nodes_from_node_names
 from .bootstrap_utils import make_graph
 from .static_causal_discovery import visualize_graph
@@ -94,36 +95,11 @@ def _resample_temporal_data(seed: int) -> pd.DataFrame:
             n=_fas_bootstrap_n, replace=True, random_state=seed
         )
 
-    rng = np.random.default_rng(seed)
-    if _fas_bootstrap_unit == "cluster":
-        if _fas_bootstrap_cluster_labels is None:
-            raise ValueError("cluster bootstrap requires cluster_labels")
-        labels = pd.Series(_fas_bootstrap_cluster_labels)
-        if len(labels) != _fas_bootstrap_n:
-            raise ValueError("cluster_labels length must match data rows")
-        unique_labels = labels.drop_duplicates().tolist()
-        sampled_labels = rng.choice(unique_labels, size=len(unique_labels), replace=True)
-        parts = []
-        for label in sampled_labels:
-            idx = labels.index[labels == label].tolist()
-            parts.append(_fas_bootstrap_data.iloc[idx])
-        return pd.concat(parts, ignore_index=True)
-
-    if _fas_bootstrap_unit == "block":
-        block_length = _fas_bootstrap_block_length or 2
-        if block_length <= 0:
-            raise ValueError("block_length must be positive")
-        if _fas_bootstrap_n <= block_length:
-            return _fas_bootstrap_data.copy().reset_index(drop=True)
-        max_start = _fas_bootstrap_n - block_length
-        parts = []
-        while sum(len(part) for part in parts) < _fas_bootstrap_n:
-            start = int(rng.integers(0, max_start + 1))
-            parts.append(_fas_bootstrap_data.iloc[start : start + block_length])
-        sample = pd.concat(parts, ignore_index=True)
-        return sample.iloc[:_fas_bootstrap_n].reset_index(drop=True)
-
-    raise ValueError(f"Unsupported bootstrap_unit: {_fas_bootstrap_unit}")
+    indices = sample_indices(
+        _fas_bootstrap_n, np.random.default_rng(seed), unit=_fas_bootstrap_unit,
+        labels=_fas_bootstrap_cluster_labels, block_length=_fas_bootstrap_block_length,
+    )
+    return _fas_bootstrap_data.iloc[indices].reset_index(drop=True)
 
 
 def bootstrap_fas_edge_stability(
@@ -182,6 +158,7 @@ def bootstrap_fas_edge_stability(
     sepset_counts: Dict[Tuple[int, int], Counter[FrozenSet[int]]] = defaultdict(Counter)
 
     fas_kwargs = dict(fas_kwargs or {})
+    fas_kwargs.setdefault("show_progress", False)
     node_names = list(data.columns)
     ci_method = fas_kwargs.pop("conditional_independence_method", "fisherz")
     if bootstrap_unit not in {"row", "cluster", "block"}:
@@ -192,7 +169,9 @@ def bootstrap_fas_edge_stability(
         raise ValueError("cluster_labels length must match data rows")
 
     max_procs = max(1, (os.cpu_count() or 1) - 1)
-    if n_jobs in (None, 0, -1):
+    if n_jobs is None:
+        n_jobs = 1
+    if n_jobs in (0, -1):
         n_jobs = max_procs
     n_jobs = max(1, min(n_jobs, resamples, max_procs))
 
@@ -241,7 +220,7 @@ def bootstrap_fas_edge_stability(
                 ),
                 maxtasksperchild=250,
             ) as pool:
-                for r in pool.imap_unordered(
+                for r in pool.imap(
                     _fas_bootstrap_worker, seeds, chunksize=chunksize
                 ):
                     yield r
@@ -260,8 +239,8 @@ def bootstrap_fas_edge_stability(
             graph_counts[graph_key] = (1, list(edges_repr))
 
         for (i, j), S in sepsets.items():
-            key = (min(i, j), max(i, j))
-            sepset_counts[key][frozenset(S)] += 1
+            key = (int(min(i, j)), int(max(i, j)))
+            sepset_counts[key][frozenset(map(int, S))] += 1
 
     probs_unordered = {k: c / resamples for k, c in counts.items()}
 

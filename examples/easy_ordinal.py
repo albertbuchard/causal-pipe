@@ -150,7 +150,7 @@ def compare_easy_dataset_with_ordinal(
     config.preprocessing_params.filter_method = "spearman"
 
     # Compare different causal discovery pipelines using the generated data and configuration
-    compare_pipelines(data, config=config)
+    return compare_pipelines(data, config=config, truth=true_graph)
 
 
 def create_true_causal_graph_easy_with_ordinal() -> GeneralGraph:

@@ -3,6 +3,8 @@ import io
 
 import matplotlib.image as mpimg
 import matplotlib.pyplot as plt
+from causallearn.graph.Edge import Edge
+from causallearn.graph.Endpoint import Endpoint
 from causallearn.graph.GeneralGraph import GeneralGraph
 from causallearn.graph.GraphNode import GraphNode
 from causallearn.search.ConstraintBased.CDNOD import cdnod
@@ -109,9 +111,10 @@ def prepare_data_for_causal_discovery(
         data[non_numeric_vars] = data[non_numeric_vars].apply(
             pd.to_numeric, errors="coerce"
         )
-        data.dropna(
-            axis=1, how="any", inplace=True
-        )  # Drop columns that couldn't be converted
+        failed = [c for c in non_numeric_vars if data[c].isna().any()]
+        if failed:
+            raise ValueError(f"Cannot convert {failed} to numbers. Enable cat_to_codes or encode explicitly.")
+        numeric_vars = list(data.columns)
     else:
         if verbose:
             print("All variables are numeric.")
@@ -394,23 +397,24 @@ def get_graph_from_result(result, labels=None):
         else:
             nodes = [GraphNode(f"X{i}") for i in range(adj_matrix.shape[0])]
         graph = GeneralGraph(nodes)
-        for i in range(adj_matrix.shape[0]):
-            for j in range(adj_matrix.shape[1]):
-                if adj_matrix[i, j] != 0:
-                    graph.add_directed_edge(nodes[i], nodes[j])
+        for target, source in np.argwhere(np.isfinite(adj_matrix) & (adj_matrix != 0)):
+            graph.add_directed_edge(nodes[source], nodes[target])
+        # RCD uses symmetric NaNs for latent common causes.
+        for i, j in np.argwhere(np.triu(np.isnan(adj_matrix) & np.isnan(adj_matrix.T), 1)):
+            graph.add_edge(Edge(nodes[i], nodes[j], Endpoint.ARROW, Endpoint.ARROW))
         return graph
-    elif "adjacency_matrices" in result:  # For VAR-LiNGAM which has multiple matrices
-        adj_matrices = result["adjacency_matrices"]
-        if labels is not None:
-            nodes = [GraphNode(labels[i]) for i in range(len(labels))]
-        else:
-            nodes = [GraphNode(f"X{i}") for i in range(adj_matrices[0].shape[0])]
-        graph = GeneralGraph(nodes)
-        for matrix in adj_matrices:
-            for i in range(matrix.shape[0]):
-                for j in range(matrix.shape[1]):
-                    if matrix[i, j] != 0:
-                        graph.add_directed_edge(nodes[i], nodes[j])
+    elif "adjacency_matrices" in result:
+        matrices = result["adjacency_matrices"]
+        if labels is None:
+            labels = [f"X{i}" for i in range(matrices[0].shape[0])]
+        waves = [
+            [GraphNode(f"{name}__lag{lag}" if lag else f"{name}__t") for name in labels]
+            for lag in range(len(matrices))
+        ]
+        graph = GeneralGraph([node for wave in waves for node in wave])
+        for lag, matrix in enumerate(matrices):
+            for target, source in np.argwhere(np.isfinite(matrix) & (matrix != 0)):
+                graph.add_directed_edge(waves[lag][source], waves[0][target])
         return graph
     elif "G" in result:
         return result["G"]
@@ -530,7 +534,7 @@ def visualize_graph(
     graph,
     edges=None,
     title=None,
-    show=True,
+    show=False,
     output_path=None,
     labels=None,
     structural_equations: Optional[Dict[str, str]] = None,
@@ -547,27 +551,30 @@ def visualize_graph(
     - structural_equations (dict): Optional mapping of node names to structural
       equation strings. When provided, equations are displayed under nodes.
     """
+    if not show and not output_path:
+        return
     pyd = graph_with_coefficient_to_pydot(
         graph,
         edges=edges,
         labels=labels,
-        dpi=300,
+        dpi=135,
         structural_equations=structural_equations,
     )
-    tmp_png = pyd.create_png()
-    sio = io.BytesIO()
-    sio.write(tmp_png)
-    sio.seek(0)
-    img = mpimg.imread(sio)
-    plt.figure(figsize=(16, 16), dpi=300)
-    plt.imshow(img)
-    plt.axis("off")
-    plt.title(title)
+    if title:
+        pyd.set_label(title)
+        pyd.set_labelloc("t")
+    png = pyd.create_png()
     if output_path:
-        plt.savefig(output_path, bbox_inches="tight", dpi=300)
-        print(f"{title} saved as {output_path}.")
+        with open(output_path, "wb") as out:
+            out.write(png)
     if show:
-        plt.show()
+        fig, ax = plt.subplots()
+        try:
+            ax.imshow(mpimg.imread(io.BytesIO(png)))
+            ax.axis("off")
+            plt.show()
+        finally:
+            plt.close(fig)
 
 
 def cross_validate_causal_discovery(

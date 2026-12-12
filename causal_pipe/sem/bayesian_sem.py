@@ -65,16 +65,8 @@ def fit_bayesian_sem_blavaan(
     import numpy as np
     import sys
 
-    # Activate automatic pandas conversion
-    pandas2ri.activate()
-
-    # Import necessary R packages
-    utils = rpackages.importr("utils")
-    base = rpackages.importr("base")
-
-    # Ensure the blavaan package is installed
     if not rpackages.isinstalled("blavaan"):
-        utils.install_packages("blavaan")
+        raise ImportError("Install R package blavaan before running Bayesian SEM")
     blavaan = rpackages.importr("blavaan")
 
     # Ensure that other necessary packages are installed
@@ -89,7 +81,7 @@ def fit_bayesian_sem_blavaan(
     ]
     for pkg in required_packages:
         if not rpackages.isinstalled(pkg):
-            utils.install_packages(pkg)
+            raise ImportError(f"Install R package {pkg} before running Bayesian SEM")
 
     # Import additional packages
     dplyr = rpackages.importr("dplyr")

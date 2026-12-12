@@ -1,43 +1,37 @@
-
 # Installation
 
-Follow these instructions to install **CausalPipe** on your system.
+Use Python 3.10 for the pinned dependency set. Install R (including development headers) **before** installing rpy2. The current package declares rpy2 even for Python-only analyses. Install Graphviz and ensure `dot` is on your PATH to save graph images. On Debian/Ubuntu these system packages are `r-base-dev` and `graphviz`.
 
-### Requirements
-- Python 3.9.6 or higher
-- R (required for `lavaan` and `mice` integration)
+## Local checkout
 
-### Installing via PyPI
-You can install **CausalPipe** using `pip`:
+In the repository root:
 
 ```bash
-pip install causal-pipe
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python -m pip check
+python -c "from causal_pipe import CausalPipe"
 ```
 
-### Additional Dependencies
-CausalPipe relies on several Python and R packages. Ensure that the following dependencies are installed:
+On Windows activate with `.venv\Scripts\activate`. For a published release use `python -m pip install causal-pipe` instead. The checked-out documentation can be newer than PyPI.
 
-#### Python Packages:
-```bash
-numpy>=1.18.0
-scipy>=1.4.0
-scikit-learn>=0.22.0
-causal-learn==0.1.3.8
-bcsl-python==0.8.0
-rpy2==3.5.16
-npeet-plus==0.2.0
-networkx==3.2.1
-pandas==2.2.3
-factor_analyzer==0.5.1
-pysr>=0.19.0  # optional, required for symbolic regression
+## Optional analysis backends
+
+Install the R packages in the same R library visible to rpy2, before analysis:
+
+```r
+install.packages(c("lavaan", "dplyr"))  # SEM and mediation
+install.packages("mice")                # R multiple imputation
+install.packages("nonnest2")            # ML Vuong comparisons
 ```
 
-#### R Packages:
-- `lavaan` (for Structural Equation Modeling)
-- `mice` (for multiple imputation)
+For numeric-only data Python imputation is available with `use_r_mice=False`. The pipeline uses the first completed frame, not pooled multiple-imputation estimates.
 
-Ensure that R is properly installed on your system and the necessary packages are available.
+For symbolic regression install Julia and run `python -m pip install -e '.[pysr]'`. Initialize with `python -c "import pysr"` while online to provision Julia dependencies. Ordinary discovery does not import the Julia runtime. The verified example uses serial execution and a held-out sample.
 
-For symbolic regression and PySR-based features you also need a working
-Julia installation. See the [PySR documentation](https://pysr.readthedocs.io/)
-for details on setting up Julia and its dependencies.
+## Headless use
+
+No GUI is needed. Use `show_plots=False` (the default) for PNG output and `save_plots=False` for a computation-only pipeline. On shared machines set `MPLBACKEND=Agg`, `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` before starting Python. FAS uses one worker by default.
+
+Run `python main.py` for a static demo, then follow the [quick start](quickstart.md). See [validation](validation.md) for checks that exercise the real backends.

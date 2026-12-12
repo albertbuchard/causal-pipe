@@ -1,5 +1,13 @@
 """Easy temporal example: one lagged driver and one lagged outcome."""
 
+import os
+from pathlib import Path
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    os.environ["MPLBACKEND"] = "Agg"
+
 import numpy as np
 import pandas as pd
 from typing import Optional
@@ -115,7 +123,8 @@ def build_temporal_easy_config(
         study_name="temporal_easy_dataset",
         output_path=output_path,
         show_plots=show_plots,
-        verbose=True,
+        verbose=False,
+        strict=True,
         seed=seed,
     )
 
@@ -127,20 +136,23 @@ def run_temporal_easy_example(config: Optional[CausalPipeConfig] = None) -> Caus
     data = generate_temporal_easy_panel(seed=config.seed)
 
     true_graph = create_true_temporal_graph_easy()
-    save_true_graph(
-        true_graph,
-        title="True Temporal Graph (EASY)",
-        output_path=config.output_path,
-        filename="temporal_easy_true_graph.png",
-    )
+    if config.save_plots:
+        save_true_graph(
+            true_graph,
+            title="True Temporal Graph (EASY)",
+            output_path=config.output_path,
+            filename="temporal_easy_true_graph.png",
+        )
 
     pipe = CausalPipe(config)
     pipe.run_pipeline(data)
 
+    print("Lag-1 self edges were required, so they are not independent discovery evidence.")
     print("\nTemporal metadata:")
     print(pipe.temporal_metadata)
     print_causal_effect_summary(
         pipe,
+        true_graph=true_graph,
         expected_edges=[
             "activity__lag1 -> mood__t",
             "activity__lag1 -> activity__t",

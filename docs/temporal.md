@@ -182,8 +182,11 @@ Temporal mode creates causal discovery constraints automatically:
 - autoregressive edges are required when `force_autoregressive_edges=True`.
 
 If you also provide FAS or FCI background knowledge, CausalPipe merges temporal
-constraints into it. User-provided constraints win if there is a conflict, and
-conflicts are recorded in `temporal_metadata.json`.
+constraints into it. Conflicts are recorded in `temporal_metadata.json` and stop discovery. Required edges are enforced after filtering and orientation. Metadata distinguishes requested edges from those inserted or changed. Never count a required edge as independent evidence.
+
+A lag is a step in observation order. Check the sampling grid first. Duplicate or missing time keys are invalid. A missing observation and a structurally absent previous wave are distinct: unavailable history is removed first, then the configured missing-data policy applies. The final retained rows determine the resampling labels, time range and counts.
+
+Panel bootstrap samples whole subjects, preserving all retained histories for duplicate draws. A single series uses moving windows of already expanded observations. No lag is recomputed at a join. `block_length` defaults to the maximum lag plus one and must be smaller than the sample. Choose a longer window for persistent dependence and check sensitivity. Blocks across subjects and irregular numeric or datetime grids are rejected. Use explicit `bootstrap_unit="row"` only to request independent row resampling. Setting a unit does not start FAS bootstrap: set `bootstrap_resamples` on FAS.
 
 ## Individual Correlations Over Time
 
@@ -198,7 +201,7 @@ Use `within_person_center=True` when you want edges to represent within-person
 dynamics. Use `include_between_person_means=True` when stable person-level
 differences should remain visible as separate predictors.
 
-For many longitudinal questions, this lag-expanded approach is a practical
+Centering cannot remove all serial dependence. FAS conditional-independence tests are still tabular tests. Bootstrap edge stability is not a correction for all their p-values. Mediation fits use their own bootstrap draw count. For many longitudinal questions, this lag-expanded approach is a practical
 first step. It is not a replacement for every dedicated temporal causal method.
 
 ## Outputs

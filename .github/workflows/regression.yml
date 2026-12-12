@@ -1,0 +1,72 @@
+name: Headless regression
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  JULIA_NUM_THREADS: "1"
+  PYTHONHASHSEED: "42"
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: setup.py
+      - name: Provision Graphviz and actual R backends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends graphviz r-base-dev r-cran-lavaan r-cran-dplyr r-cran-mice
+          Rscript -e 'stopifnot(all(sapply(c("lavaan", "dplyr", "mice"), requireNamespace, quietly=TRUE)))'
+      - run: python -m pip install '.[docs]' pytest
+      - run: python -m pip check
+      - name: Fast regressions
+        run: python -m pytest -q -rs -m 'not lavaan'
+      - name: Real SEM and imputation
+        run: |
+          python -c 'import rpy2.robjects'
+          python -m pytest -q -rs -m lavaan
+      - name: Reverse collection order
+        env:
+          PYTHONHASHSEED: "1"
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import pytest
+          paths = sorted(map(str, Path("tests").glob("test_*.py")), reverse=True)
+          raise SystemExit(pytest.main(["-q", "-rs", *paths]))
+          PY
+      - run: python tests/validate_examples.py
+      - run: python tests/panel_recovery.py
+      - run: python -m mkdocs build --strict
+  julia:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: "1.11"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends graphviz r-base-dev
+          python -m pip install '.[pysr]'
+          python -c 'import pysr'
+      - run: python examples/pysr_example.py

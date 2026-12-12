@@ -249,7 +249,7 @@ def check_suitability(data):
 
 
 # Function 2: Determine Number of Factors
-def determine_number_of_factors(data):
+def determine_number_of_factors(data, *, show=False, output_path=None):
     """
     Determines the number of factors to retain using eigenvalues and a scree plot.
 
@@ -265,15 +265,18 @@ def determine_number_of_factors(data):
     fa.fit(data)
     eigenvalues, _ = fa.get_eigenvalues()
 
-    # Create scree plot
-    plt.figure(figsize=(8, 6))
-    plt.scatter(range(1, len(eigenvalues) + 1), eigenvalues, color="blue")
-    plt.plot(range(1, len(eigenvalues) + 1), eigenvalues, color="blue")
-    plt.title("Scree Plot")
-    plt.xlabel("Factor Number")
-    plt.ylabel("Eigenvalue")
-    plt.grid()
-    plt.show()
+    if show or output_path:
+        fig, ax = plt.subplots(figsize=(8, 6))
+        try:
+            ax.plot(range(1, len(eigenvalues) + 1), eigenvalues, "bo-")
+            ax.set(title="Scree Plot", xlabel="Factor Number", ylabel="Eigenvalue")
+            ax.grid()
+            if output_path:
+                fig.savefig(output_path)
+            if show:
+                plt.show()
+        finally:
+            plt.close(fig)
 
     # Determine number of factors where eigenvalue > 1
     n_factors = sum(eigenvalues > 1)
@@ -368,19 +371,9 @@ def perform_cfa_and_check_invariance(data, model_string, group_variable):
     from rpy2.robjects import pandas2ri
     from rpy2.robjects.conversion import localconverter
     import rpy2.robjects.packages as rpackages
-    import rpy2.robjects.lib.ggplot2 as ggplot2
 
-    # Activate automatic pandas conversion
-    pandas2ri.activate()
-
-    # Import necessary R packages
-    utils = rpackages.importr("utils")
-    base = rpackages.importr("base")
-
-    # Ensure the lavaan package is installed
     if not rpackages.isinstalled("lavaan"):
-        utils.install_packages("lavaan")
-    lavaan = rpackages.importr("lavaan")
+        raise ImportError("Install R package lavaan before running factor analysis")
 
     # Convert the pandas DataFrame to R DataFrame
     with localconverter(ro.default_converter + pandas2ri.converter):
@@ -467,17 +460,8 @@ def get_factor_scores_from_cfa(data, model_string, factor_names=None):
     import rpy2.robjects.packages as rpackages
     import pandas as pd
 
-    # Activate automatic pandas conversion
-    pandas2ri.activate()
-
-    # Import necessary R packages
-    utils = rpackages.importr("utils")
-    base = rpackages.importr("base")
-
-    # Ensure the lavaan package is installed
     if not rpackages.isinstalled("lavaan"):
-        utils.install_packages("lavaan")
-    lavaan = rpackages.importr("lavaan")
+        raise ImportError("Install R package lavaan before running factor analysis")
 
     # Convert the pandas DataFrame to R DataFrame
     with localconverter(ro.default_converter + pandas2ri.converter):

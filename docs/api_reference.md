@@ -2,35 +2,10 @@
 
 Welcome to the **CausalPipe** API Reference. This section provides detailed information about the classes, methods, and functions available in the **CausalPipe** package. Whether you're integrating **CausalPipe** into your workflow or extending its functionality, this guide will help you navigate its components effectively.
 
-## Table of Contents
-
-- [Classes](#classes)
-  - [CausalPipe](#causalpipe)
-	  - [CausalPipeConfig](#causalpipeconfig)
-	    - [VariableTypes](#variabletypes)
-	    - [DataPreprocessingParams](#datapreprocessingparams)
-	    - [TemporalConfig](#temporalconfig)
-	    - [SkeletonMethod](#skeletonmethod)
-	      - [BCSLSkeletonMethod](#bcslskeletonmethod)
-      - [FASSkeletonMethod](#fasskeletonmethod)
-    - [OrientationMethod](#orientationmethod)
-      - [FCIOrientationMethod](#fciorientationmethod)
-      - [HillClimbingOrientationMethod](#hillclimbingorientationmethod)
-    - [CausalEffectMethod](#causaleffectmethod)
-      - [PearsonCausalEffectMethod](#pearsoncausaleffectmethod)
-      - [SpearmanCausalEffectMethod](#spearmancausaleffectmethod)
-      - [MICausalEffectMethod](#micausaleffectmethod)
-      - [KCICausalEffectMethod](#kcicausaleffectmethod)
-      - [SEMCausalEffectMethod](#semcausaleffectmethod)
-      - [SEMClimbingCausalEffectMethod](#semclimbingcausaleffectmethod)
-      - [PYSRCausalEffectMethod](#pysrcausaleffectmethod)
-      - [PYSRCausalEffectMethodHillClimbing](#pysrcausaleffectmethodhillclimbing)
-  - [SEMScore](#semscore)
-- [Functions](#functions)
-  - [fit_sem_lavaan](#fit_sem_lavaan)
-  - [search_best_graph_climber](#search_best_graph_climber)
-
----
+- [Pipeline](#causalpipe) and [configuration](#causalpipeconfig)
+- [Temporal setup](#temporalconfig) and [mediation](#mediationanalysisconfig)
+- [Discovery](#skeletonmethod) and [effect methods](#causaleffectmethod)
+- [SEM](#fit_sem_lavaan), [covariance search](#search_best_graph_climber) and [PySR](#pysr-integration)
 
 ## Classes
 
@@ -99,6 +74,12 @@ Executes the full causal discovery pipeline: preprocessing, skeleton identificat
 - **Parameters:**
   - `df` (`pd.DataFrame`): Raw input data.
 
+#### Mediation entry points
+
+`pipe.run_mediation_analysis(data=None, mediation_config=None)` uses the current run if `data` is omitted. Supplying a frame starts a new run, as does `analyze_mediation(data, pipe_config, mediation_config)` from `causal_pipe`. A config supplied to the method takes precedence over `pipe.config.mediation_config`. The ordinary pipeline does not run mediation automatically.
+
+The return value contains `analyses` keyed by spec name, `config`, and `output_path`. Each analysis records resolved names, candidate syntax, coefficients, interval settings, model scores, graph evidence, classification and warnings. See [worked static and repeated-measures examples](mediation.md).
+
 #### **`show_errors()`**
 
 Displays all logged errors in a user-friendly format.
@@ -138,7 +119,10 @@ Retrieves the names of ordinal and nominal variables.
 - `mediation_config` (`Optional[MediationAnalysisConfig]`, default `None`): Optional configuration for testing user-defined mediation paths.
 - `study_name` (`str`): Unique identifier for the study.
 - `output_path` (`str`): Directory where results will be saved.
-- `show_plots` (`bool`): Whether to show plots.
+- `show_plots` (default `False`): Open interactive plots only on request.
+- `save_plots` (default `True`): Write PNGs. Set both flags to `False` to skip rendering.
+- `strict` (default `False`): Re-raise pipeline errors after logging. Otherwise inspect `pipe.errors` before interpreting any output.
+- `seed`: Python and R initialization seed. Set `bootstrap_random_state` for FAS, `bootstrap_seed` for mediation, and backend-specific PySR seeds separately.
 - `verbose` (`bool`): Enable verbose logging.
 
 ---
@@ -198,10 +182,12 @@ Retrieves the names of ordinal and nominal variables.
     - `variables` (`Optional[List[str]]`, default `None`): Optional subset of declared variables to expand. If omitted, all variables in `VariableTypes` are used.
     - `allow_contemporaneous_edges` (`bool`, default `True`): Whether current-time nodes such as `x__t` and `y__t` may be connected.
     - `force_autoregressive_edges` (`bool`, default `False`): Whether edges like `x__lag1 -> x__t` should be required.
-    - `drop_rows_with_incomplete_lags` (`bool`, default `True`): Whether rows missing requested lag values are dropped before discovery.
+    - `drop_rows_with_incomplete_lags` (`bool`, default `True`): Exclude rows without sufficient preceding waves. The preprocessing missing-data policy handles missing measurements.
     - `within_person_center` (`bool`, default `False`): Whether panel variables are person-mean centered before lag expansion. Requires `id_col` and continuous variables.
     - `include_between_person_means` (`bool`, default `False`): Whether subject mean columns like `x__between` are added. Requires `id_col`.
     - `bootstrap_unit` (`Optional[Literal["row", "block", "cluster"]]`, default `None`): Bootstrap strategy override. Defaults to `cluster` for panel data and `block` for single time series.
+
+    - `block_length` (optional integer, at least 2): Number of consecutive expanded rows to draw at once. Defaults to `max(lags)+1`. Must be smaller than the retained series when drawing blocks.
 
 - **Generated Runtime Metadata:**
     - `CausalPipe.temporal_metadata`: Summary written to `temporal_metadata.json`.
@@ -220,9 +206,11 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
     - `specs` (`List[MediationSpec]`): Mediation paths to test.
     - `estimator` (`str`, default `"ML"`): lavaan estimator used for mediation SEMs.
     - `bootstrap_samples` (`int`, default `1000`): Number of bootstrap samples for indirect-effect confidence intervals.
-    - `alpha` (`float`, default `0.05`): Significance level for effect classification.
+    - `alpha` (`float`, default `0.05`): Interval level is `1-alpha`.
+    - `bootstrap_seed` (default `42`): Resampling seed. Zero samples selects analytic intervals.
+    - `comparison_tolerance` (default `2.0`): Maximum allowed excess over the best comparable BIC (AIC fallback) for the interval-supported label.
     - `compare_models` (`bool`, default `True`): Whether model-comparison metrics should be reported.
-    - `apply_background_knowledge` (`bool`, default `True`): Whether requested path constraints should be recorded as mediation background knowledge.
+    - `apply_background_knowledge` (`bool`, default `True`): Require the path when running fresh discovery. Does not reorient an existing graph. Strict discovery checks disable this for the entire batch.
     - `include_effect_method_evidence` (`bool`, default `True`): Whether existing causal-effect matrices are summarized for requested path edges.
 
 #### MediationSpec
@@ -237,7 +225,7 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
     - `mode` (`"parallel"` or `"serial"`, default `"parallel"`): Multiple mediator structure.
     - `temporal_lags` (`Optional[MediationTemporalLags]`, default `None`): Explicit temporal lag mapping.
     - `variables_are_lagged` (`bool`, default `False`): Set True when passing already-expanded temporal names.
-    - `require_discovered_path` (`bool`, default `False`): If True, classification requires the discovered graph to contain the requested path.
+    - `require_discovered_path` (`bool`, default `False`): If True, classification requires every requested edge to be independently oriented forward. A forced path does not qualify.
     - `name` (`Optional[str]`, default `None`): Optional output folder/result key.
 
 #### MediationTemporalLags
@@ -248,6 +236,7 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
     - `treatment` (`int`): Treatment lag.
     - `mediators` (`List[int]`): Mediator lags in the same order as `MediationSpec.mediators`.
     - `outcome` (`int`, default `0`): Outcome lag.
+    - `covariates` (optional list): One lag per adjustment variable. Defaults to treatment time. Future adjustment is rejected.
 
 ---
 
@@ -290,7 +279,7 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
 
 - **Attributes:**
     - `name` (`SkeletonMethodNameEnum`, default `SkeletonMethodNameEnum.BCSL`): Name of the skeleton method.
-    - `num_bootstrap_samples` (`int`, default `100`): Number of bootstrap samples. Must be positive.
+    - `bootstrap_resamples` (`int`, default `100`): Positive number of bootstrap samples. BCSL defaults to `fisherz`. The old `num_bootstrap_samples` name is deprecated.
     - `multiple_comparison_correction` (`Optional[MultipleComparisonCorrectionEnum]`, default `None`): Method for multiple comparison correction.
       - **Options:**
         - `"fdr"`
@@ -300,7 +289,7 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
     - `max_k` (`int`, default `3`): Maximum conditioning set size. Must be non-negative.
 
 - **Validations:**
-    - `num_bootstrap_samples` must be positive.
+    - `bootstrap_resamples` must be positive.
     - `use_aee_alpha` must be between `0.0` and `1.0`.
     - `alpha` (inherited) must be between `0.0` and `1.0`.
     - `max_k` must be non-negative.
@@ -317,6 +306,10 @@ Temporal mode currently supports FAS skeleton discovery with FCI orientation. BC
     - `name` (`SkeletonMethodNameEnum`, default `SkeletonMethodNameEnum.FAS`): Name of the skeleton method.
     - `depth` (`int`, default `3`): Depth parameter for FAS. Must be non-negative.
     - `knowledge` (`Optional[BackgroundKnowledge]`, default `None`): Background knowledge for FAS.
+    - `bootstrap_resamples` (default `0`): Number of skeleton stability draws. Separate from mediation intervals.
+    - `bootstrap_random_state`: Optional resampling seed.
+    - `bootstrap_edge_threshold`: Optional minimum retained frequency between 0 and 1.
+    - `n_jobs` (default `1`): Bootstrap workers.
 
 - **Validations:**
     - `depth` must be non-negative.
@@ -491,7 +484,8 @@ SEMScore(
   - `var_names` (`Optional[Dict[str, str]]`, default `None`): A dictionary mapping current factor names to meaningful names. Example: `{'Academic': 'Academic_Ability', 'Arts': 'Artistic_Skills'}`.
   - `estimator` (`str`, default `"MLR"`): The estimator to use for fitting the SEM model. Options include `"MLM"`, `"MLR"`, `"ULS"`, `"WLSMV"`, etc. `"bayesian"` is not yet implemented.
   - `return_metrics` (`bool`, default `False`): Whether to return additional fit metrics in the output.
-  - `ordered` (`Optional[List[str]]`, default `None`): A list of variable names that are ordered (ordinal variables). Currently not implemented and will be ignored with a warning.
+  - `ordered` (`Optional[List[str]]`, default `None`): A list of variable names that are ordered (ordinal variables).
+    - `se="bootstrap", bootstrap=1000, level=0.95`: Request lavaan row-bootstrap intervals for independent observations with a compatible estimator such as ML. Parameters defined with `:=` appear in `defined_parameters`. For dependent rows use the mediation wrapper with temporal configuration. Currently not implemented and will be ignored with a warning.
 
 #### Methods
 
@@ -533,6 +527,9 @@ fit_sem_lavaan(
     estimator: str = "MLM",
     model_2_string: Optional[str] = None,
     ordered: Optional[List[str]] = None,
+    exogenous_vars_model_1=None, exogenous_vars_model_2=None,
+    exogenous_residual_covariances=False,
+    se=None, bootstrap=None, level=0.95,
 ) -> Dict[str, Any]
 ```
 
@@ -588,515 +585,24 @@ fit_sem_lavaan(
 
 ### search_best_graph_climber
 
-**`search_best_graph_climber`** searches for the best graph structure using hill-climbing based on SEM fit.
-
 ```python
-search_best_graph_climber(
-    data: pd.DataFrame,
-    initial_graph: GeneralGraph,
-    node_names: Optional[List[str]] = None,
-    max_iter: int = 1000,
-    estimator: str = "MLM",
-    finalize_with_resid_covariances: bool = False,
-    mi_cutoff: float = 10.0,
-    sepc_cutoff: float = 0.10,
-    max_add: int = 5,
-    delta_stop: float = 0.003,
-    whitelist_pairs: Optional[pd.DataFrame] = None,
-    forbid_pairs: Optional[pd.DataFrame] = None,
-    same_occasion_regex: Optional[str] = None,
-    ordered: Optional[List[str]] = None,
-    *,
-    respect_pag: bool = False,
-    bootstrap_resamples: int = 0,
-    bootstrap_random_state: Optional[int] = None,
-    n_jobs: Optional[int] = 1,
-) -> Tuple[GeneralGraph, Dict[str, Any]]
+from causal_pipe.sem.sem import search_best_graph_climber
+
+best_graph, result = search_best_graph_climber(
+    data, initial_graph=graph, node_names=list(data.columns),
+    max_iter=100, estimator="ML", respect_pag=True,
+    finalize_with_resid_covariances=True,
+    augmentation_options={"mi_cutoff": 10.0, "sepc_cutoff": 0.10, "max_add": 1},
+)
 ```
 
-- **Parameters:**
-    - `data` (`pd.DataFrame`): The dataset used for SEM fitting.
-    - `initial_graph` (`GeneralGraph`): The initial graph structure to start the search.
-    - `node_names` (`Optional[List[str]]`, default `None`): A list of variable names in the dataset.
-    - `max_iter` (`int`, default `1000`): The maximum number of iterations for the hill-climbing search.
-    - `estimator` (`str`, default `"MLM"`): The estimator to use for fitting the SEM model. Options include `"MLM"`, `"MLR"`, `"ULS"`, `"WLSMV"`.
-    - `finalize_with_resid_covariances` (`bool`, default `False`): If `True`, run a post-hoc stepwise residual covariance augmentation.
-    - `mi_cutoff` (`float`, default `10.0`): Minimum modification index threshold for considering a covariance.
-    - `sepc_cutoff` (`float`, default `0.10`): Minimum absolute `sepc.all` threshold.
-    - `max_add` (`int`, default `5`): Maximum number of covariances to add.
-    - `delta_stop` (`float`, default `0.003`): Minimum improvement required in fit indices to continue.
-    - `whitelist_pairs` (`Optional[pd.DataFrame]`, default `None`): Optional whitelist of pairs (`lhs`, `rhs`).
-    - `forbid_pairs` (`Optional[pd.DataFrame]`, default `None`): Optional blocklist of pairs.
-    - `same_occasion_regex` (`Optional[str]`, default `None`): Regex enforcing same-occasion pairs unless whitelisted.
-    - `ordered` (`Optional[List[str]]`, default `None`): Ordered categorical variables in the data.
-    - `respect_pag` (`bool`, default `False`): When `True`, the search preserves PAG marks (no change to ↔, →, —; only resolves circle endpoints consistent with PAG semantics).
-    - `bootstrap_resamples` (`int`, default `0`): If greater than `0`, run the SEM hill climber on bootstrap resamples to estimate orientation probabilities after hill climbing.
-    - `bootstrap_random_state` (`Optional[int]`, default `None`): Seed for the hill-climb bootstrap resampling procedure.
-    - `n_jobs` (`Optional[int]`, default `1`): Number of worker processes to use for bootstrapped hill climbing.
+The default search uses `max_iter=1000`, `estimator="MLM"`, no augmentation and `ordered=None`. The higher-level `SEMClimbingCausalEffectMethod` accepts the augmentation options directly, including allowed and forbidden variable pairs. When enabled, inspect `resid_cov_aug` for the initial and final syntax, fit history and added covariances. An already modeled covariance is not a new discovery. Selecting a model and testing it on the same rows is exploratory.
 
-- **Returns:**
-    - `Tuple[GeneralGraph, Dict[str, Any]]`: A tuple containing:
-        - `best_graph` (`GeneralGraph`): The graph structure with the best SEM fit.
-        - `best_score` (`Dict[str, Any]`): SEM results. When residual covariance augmentation is enabled, this dictionary also includes `without_added_covariance_score` (the pre-augmentation score) and `resid_cov_aug` (details of the augmentation step). If hill-climb bootstrapping is requested, `hc_edge_orientation_probabilities` contains orientation probabilities after hill climbing.
+### Results and reproducibility
 
-- **Usage Example:**
+Read `pipe.output_path` after the run. The first analysis uses `output_path/study_name`; subsequent analyses use a fresh `runs/<id>` below it. Repeated mediation calls on one graph use separate report directories. The run manifest contains the input fingerprint, available version information, effective configuration, named graph, counts, errors and mediation model details. Restore the configuration with `CausalPipeConfig.model_validate(manifest["config"])`.
 
-  ```python
-  import pandas as pd
-  from causallearn.graph.GeneralGraph import GeneralGraph
-  
-  data = pd.read_csv("your_data.csv")
-  initial_graph = GeneralGraph(nodes=[0, 1, 2], edges={})
-  
-  best_graph, best_score = search_best_graph_climber(
-      data=data,
-      initial_graph=initial_graph,
-      max_iter=500,
-      estimator="MLR",
-      finalize_with_resid_covariances=True,
-  )
-
-  print(best_graph)
-  print(best_score["fit_measures"])
-  ```
-
----
-
-## Updated Configuration Classes
-
-Below are the updated Pydantic classes used for configuring the **CausalPipe** pipeline. These classes incorporate enums for various configurable options and include validations to ensure configuration integrity.
-
-### Enumerations
-
-```python
-from enum import Enum
-
-class HandlingMissingEnum(str, Enum):
-    IMPUTE = "impute"
-    DROP = "drop"
-    ERROR = "error"
-
-class ImputationMethodEnum(str, Enum):
-    MICE = "mice"
-    SIMPLE = "simple"
-
-class FilterMethodEnum(str, Enum):
-    MUTUAL_INFO = "mutual_info"
-    PEARSON = "pearson"
-    LASSO = "lasso"
-
-class SkeletonMethodNameEnum(str, Enum):
-    BCSL = "BCSL"
-    FAS = "FAS"
-
-class ConditionalIndependenceMethodEnum(str, Enum):
-    FISHERZ = "fisherz"
-    KCI = "kci"
-    D_SEPARATION = "d_separation"
-    GSQ = "gsq"
-    CHISQ = "chisq"
-    MC_FISHERZ = "mc_fisherz"
-    MV_FISHERZ = "mv_fisherz"
-
-class MultipleComparisonCorrectionEnum(str, Enum):
-    FDR = "fdr"
-    BONFERRONI = "bonferroni"
-
-class OrientationMethodNameEnum(str, Enum):
-    FCI = "FCI"
-    HILL_CLIMBING = "Hill Climbing"
-
-class CausalEffectMethodNameEnum(str, Enum):
-    PEARSON = "pearson"
-    SPEARMAN = "spearman"
-    MI = "mi"
-    KCI = "kci"
-    SEM = "sem"
-    SEM_CLIMBING = "sem-climbing"
-```
-
-### Pydantic Models with Validations
-
-#### VariableTypes
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import List
-
-class VariableTypes(BaseModel):
-    """
-    Define variable types for the dataset.
-    """
-
-    continuous: List[str]
-    ordinal: List[str] = Field(default_factory=list)
-    nominal: List[str] = Field(default_factory=list)
-```
-
-#### DataPreprocessingParams
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import List, Optional, Dict, Any
-
-class DataPreprocessingParams(BaseModel):
-    """
-    Parameters for data preprocessing.
-
-    Attributes:
-        no_preprocessing (bool): True if no preprocessing is required.
-        handling_missing (HandlingMissingEnum): Method to handle missing values.
-        cat_to_codes (bool): True if categorical variables should be converted to codes.
-        standardize (bool): True if the data should be standardized.
-        imputation_method (ImputationMethodEnum): Method to impute missing values.
-        use_r_mice (bool): True if R MICE should be used for imputation.
-        full_obs_cols (Optional[List[str]]): Columns with full observations - row is dropped if any missing values.
-        keep_only_correlated_with (Optional[List[str]]): List of target variables. Only features correlated with these targets are kept.
-        filter_method (FilterMethodEnum): Method to filter out features without correlation with the target.
-        filter_threshold (float): Threshold for the filter method.
-        kwargs (Optional[Dict[str, Any]]): Additional parameters for the preprocessing.
-    """
-
-    no_preprocessing: bool = False
-    handling_missing: HandlingMissingEnum = HandlingMissingEnum.IMPUTE
-    cat_to_codes: bool = True
-    standardize: bool = True
-
-    # Imputation parameters
-    imputation_method: ImputationMethodEnum = ImputationMethodEnum.MICE
-    use_r_mice: bool = True
-    full_obs_cols: Optional[List[str]] = None
-
-    # Filter out features without correlation with the target
-    keep_only_correlated_with: Optional[List[str]] = None
-    filter_method: FilterMethodEnum = FilterMethodEnum.MUTUAL_INFO
-    filter_threshold: float = 0.1
-
-    kwargs: Optional[Dict[str, Any]] = Field(default_factory=dict)
-
-    # Validation for filter_threshold
-    @field_validator("filter_threshold")
-    @classmethod
-    def check_filter_threshold(cls, v):
-        if not (0.0 <= v <= 1.0):
-            raise ValueError("filter_threshold must be between 0.0 and 1.0")
-        return v
-
-    class Config:
-        validate_assignment = True
-```
-
-#### SkeletonMethod
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional, Dict, Any
-
-class SkeletonMethod(BaseModel):
-    """
-    Configuration for skeleton identification.
-    """
-
-    name: SkeletonMethodNameEnum
-    conditional_independence_method: ConditionalIndependenceMethodEnum = (
-        ConditionalIndependenceMethodEnum.FISHERZ
-    )
-    alpha: float = 0.05
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict)
-    bootstrap_resamples: int = 0
-    bootstrap_random_state: Optional[int] = None
-
-    # Validation for alpha
-    @field_validator("alpha")
-    @classmethod
-    def check_alpha(cls, v):
-        if not (0.0 < v < 1.0):
-            raise ValueError("alpha must be between 0.0 and 1.0")
-        return v
-
-    @field_validator("bootstrap_resamples")
-    @classmethod
-    def check_bootstrap_resamples(cls, v):
-        if v < 0:
-            raise ValueError("bootstrap_resamples must be non-negative")
-        return v
-
-    class Config:
-        validate_assignment = True
-```
-
-##### BCSLSkeletonMethod
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional, Dict, Any
-
-class BCSLSkeletonMethod(SkeletonMethod):
-    """
-    Configuration for BCSL skeleton identification.
-    """
-
-    name: SkeletonMethodNameEnum = SkeletonMethodNameEnum.BCSL
-    num_bootstrap_samples: int = 100
-    multiple_comparison_correction: Optional[MultipleComparisonCorrectionEnum] = None
-    bootstrap_all_edges: bool = True
-    use_aee_alpha: float = 0.05
-    max_k: int = 3
-
-    # Validation for num_bootstrap_samples
-    @field_validator("num_bootstrap_samples")
-    @classmethod
-    def check_num_bootstrap_samples(cls, v):
-        if v <= 0:
-            raise ValueError("num_bootstrap_samples must be positive")
-        return v
-
-    # Validation for use_aee_alpha and alpha
-    @field_validator("use_aee_alpha", "alpha", mode="before")
-    @classmethod
-    def check_alpha_values(cls, v):
-        if not (0.0 < v < 1.0):
-            raise ValueError("alpha values must be between 0.0 and 1.0")
-        return v
-
-    # Validation for max_k
-    @field_validator("max_k")
-    @classmethod
-    def check_max_k(cls, v):
-        if v < 0:
-            raise ValueError("max_k must be non-negative")
-        return v
-```
-
-##### FASSkeletonMethod
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional
-from causallearn.utils.PCUtils.BackgroundKnowledge import BackgroundKnowledge
-
-class FASSkeletonMethod(SkeletonMethod):
-    """
-    Configuration for FAS skeleton identification.
-    """
-
-    name: SkeletonMethodNameEnum = SkeletonMethodNameEnum.FAS
-    depth: int = 3
-    knowledge: Optional[BackgroundKnowledge] = None
-
-    # Validation for depth
-    @field_validator("depth")
-    @classmethod
-    def check_depth(cls, v):
-        if v < 0:
-            raise ValueError("depth must be non-negative")
-        return v
-
-    class Config:
-        arbitrary_types_allowed = True  # Allows non-Pydantic types like BackgroundKnowledge
-```
-
----
-
-#### OrientationMethod
-
-```python
-from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
-
-class OrientationMethod(BaseModel):
-    """
-    Configuration for edge orientation.
-    """
-
-    name: OrientationMethodNameEnum
-    conditional_independence_method: ConditionalIndependenceMethodEnum = (
-        ConditionalIndependenceMethodEnum.FISHERZ
-    )
-    bootstrap_resamples: int = 0
-    bootstrap_random_state: Optional[int] = None
-
-    class Config:
-        validate_assignment = True
-
-    @field_validator("bootstrap_resamples")
-    @classmethod
-    def check_bootstrap_resamples(cls, v):
-        if v < 0:
-            raise ValueError("bootstrap_resamples must be non-negative")
-        return v
-```
-
-##### FCIOrientationMethod
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional
-from causallearn.utils.PCUtils.BackgroundKnowledge import BackgroundKnowledge
-
-class FCIOrientationMethod(OrientationMethod):
-    """
-    Configuration for FCI orientation method.
-    """
-
-    name: OrientationMethodNameEnum = OrientationMethodNameEnum.FCI
-    background_knowledge: Optional[BackgroundKnowledge] = None
-    alpha: float = 0.05
-    max_path_length: int = 3
-
-    # Validation for alpha
-    @field_validator("alpha")
-    @classmethod
-    def check_alpha(cls, v):
-        if not (0.0 < v < 1.0):
-            raise ValueError("alpha must be between 0.0 and 1.0")
-        return v
-
-    # Validation for max_path_length
-    @field_validator("max_path_length")
-    @classmethod
-    def check_max_path_length(cls, v):
-        if v < 0:
-            raise ValueError("max_path_length must be non-negative")
-        return v
-
-    class Config:
-        arbitrary_types_allowed = True  # Allows non-Pydantic types like BackgroundKnowledge
-```
-
-##### HillClimbingOrientationMethod
-
-```python
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional, Dict, Any
-
-class HillClimbingOrientationMethod(OrientationMethod):
-    """
-    Configuration for Hill Climbing orientation method.
-    """
-
-    name: OrientationMethodNameEnum = OrientationMethodNameEnum.HILL_CLIMBING
-    max_k: int = 3
-    multiple_comparison_correction: Optional[MultipleComparisonCorrectionEnum] = None
-
-    # Validation for max_k
-    @field_validator("max_k")
-    @classmethod
-    def check_max_k(cls, v):
-        if v < 0:
-            raise ValueError("max_k must be non-negative")
-        return v
-```
-
----
-
-#### CausalEffectMethod
-
-```python
-from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
-
-class CausalEffectMethod(BaseModel):
-    """
-    Configuration for causal effect estimation methods.
-
-    Attributes:
-        name (CausalEffectMethodNameEnum): Name of the method.
-        directed (bool): True if the method starts from the directed graph,
-                        False if it will use the undirected graph (Markov Blanket / General Skeleton).
-        params (Optional[Dict[str, Any]]): Additional parameters for the method.
-            - For `'pysr'`, accepts ``hc_orient_undirected_edges`` (`bool`, default
-              ``True``) to attempt hill-climbing orientation of undirected edges
-              before fitting PySR; when ``False`` undirected neighbors are
-              treated as parents.
-    """
-
-    name: CausalEffectMethodNameEnum = CausalEffectMethodNameEnum.PEARSON
-    directed: bool = True
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict)
-```
-
----
-
-#### CausalPipeConfig
-
-```python
-from pydantic import BaseModel, Field
-from typing import List, Optional
-import uuid
-
-class CausalPipeConfig(BaseModel):
-    """
-    Comprehensive configuration for CausalPipe.
-
-    Attributes:
-        variable_types (VariableTypes): Definitions of variable types.
-        preprocessing_params (DataPreprocessingParams): Data preprocessing parameters.
-        skeleton_method (SkeletonMethod): Configuration for skeleton identification.
-        orientation_method (OrientationMethod): Configuration for edge orientation.
-        causal_effect_methods (Optional[List[CausalEffectMethod]]): List of causal effect estimation methods.
-        study_name (str): Unique identifier for the study.
-        output_path (str): Path to save the results.
-        show_plots (bool): Whether to display plots.
-        verbose (bool): Whether to enable verbose logging.
-    """
-
-    variable_types: VariableTypes = Field(
-        default_factory=lambda: VariableTypes(continuous=[], ordinal=[], nominal=[])
-    )
-    preprocessing_params: DataPreprocessingParams = Field(
-        default_factory=DataPreprocessingParams
-    )
-    skeleton_method: SkeletonMethod = Field(default_factory=FASSkeletonMethod)
-    orientation_method: OrientationMethod = Field(default_factory=FCIOrientationMethod)
-    causal_effect_methods: Optional[List[CausalEffectMethod]] = Field(
-        default_factory=lambda: [CausalEffectMethod()]
-    )
-    study_name: str = Field(default_factory=lambda: f"study_{uuid.uuid4()}")
-    output_path: str = "./output/causal_toolkit_results"
-    show_plots: bool = True
-    verbose: bool = False
-
-    class Config:
-        arbitrary_types_allowed = True
-        validate_assignment = True
-```
-
----
-
-### Enumerations Explained
-
-- **`HandlingMissingEnum`**: Defines methods to handle missing data.
-  - `"impute"`: Fill missing values using imputation.
-  - `"drop"`: Remove rows with missing values.
-  - `"error"`: Raise an error if missing values are found.
-
-- **`ImputationMethodEnum`**: Specifies the imputation technique.
-  - `"mice"`: Multivariate Imputation by Chained Equations.
-  - `"simple"`: Simple imputation methods like mean or median.
-
-- **`FilterMethodEnum`**: Determines the method for feature filtering based on correlation.
-  - `"mutual_info"`: Mutual Information.
-  - `"pearson"`: Pearson Correlation.
-  - `"lasso"`: Lasso Regression for feature selection.
-
-- **`SkeletonMethodNameEnum`**: Names of skeleton identification methods.
-  - `"BCSL"`: Bootstrap-based Causal Structure Learning.
-  - `"FAS"`: Fast Adjacency Search.
-
-- **`ConditionalIndependenceMethodEnum`**: Methods used for conditional independence testing.
-  - `"fisherz"`, `"kci"`, `"d_separation"`, `"gsq"`, `"chisq"`, `"mc_fisherz"`, `"mv_fisherz"`.
-
-- **`MultipleComparisonCorrectionEnum`**: Techniques to correct for multiple comparisons.
-  - `"fdr"`: False Discovery Rate.
-  - `"bonferroni"`: Bonferroni Correction.
-
-- **`OrientationMethodNameEnum`**: Names of edge orientation methods.
-  - `"FCI"`: Fast Causal Inference.
-  - `"Hill Climbing"`: Hill Climbing Algorithm.
-
-- **`CausalEffectMethodNameEnum`**: Names of methods for estimating causal effects.
-  - `'pearson'`, `'spearman'`, `'mi'`, `'kci'`, `'sem'`, `'sem-climbing'`, `'pysr'`.
+Matrix JSON files specify `method`, `variables`, `shape` and numeric `values` in label order. Missing nonfinite values serialize as JSON null. A nonadjacent zero is a mask, not proof of independence. See [validation and migration](validation.md).
 
 ## PySR Integration
 

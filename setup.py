@@ -13,7 +13,7 @@ setup(
     install_requires=[
         "numpy==1.26.0",
         "scipy>=1.4.0",
-        "scikit-learn>=0.22.0",
+        "scikit-learn>=1.2",
         "causal-learn==0.1.3.8",
         "bcsl-python==0.8.0",
         "rpy2==3.5.16",
@@ -26,7 +26,10 @@ setup(
         "graphviz==0.20.3",
         "pydantic==2.9.2",
         "pydot==3.0.2",
+        "statsmodels>=0.14",
+        "sympy>=1.10",
     ],
+    extras_require={"pysr": ["pysr>=1.5,<2"], "docs": ["mkdocs-material>=9,<10"]},
     classifiers=[
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: MIT License",

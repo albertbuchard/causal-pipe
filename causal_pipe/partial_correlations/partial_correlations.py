@@ -367,33 +367,24 @@ def partial_corr_test(
         if Z is not None:
             Z_target = Z
             Z_source = Z
-        if Z_source is None and Z_target is None:
-            if conditional_indepence_method == "pearson":
-                r, p_value = stats.pearsonr(X, Y)
-            else:
-                r, p_value = spearmanr(X, Y)
-        else:
-            # Regress X on Z
-            if Z_source is None:
-                residuals_x = X
-            else:
-                beta_xz = np.linalg.lstsq(Z_source, X, rcond=None)[0]
-                residuals_x = X - Z_source @ beta_xz
+        def residual(values, predictors):
+            if conditional_indepence_method == "spearman":
+                values = stats.rankdata(values, axis=0)
+                if predictors is not None:
+                    predictors = stats.rankdata(predictors, axis=0)
+            if predictors is None:
+                return values.ravel()
+            design = np.column_stack((np.ones(len(values)), predictors))
+            beta = np.linalg.lstsq(design, values, rcond=None)[0]
+            return (values - design @ beta).ravel()
 
-            # Regress Y on Z or Z_target if provided
-            if Z_target is None:
-                residuals_y = Y
-            else:
-                beta_yz = np.linalg.lstsq(Z_target, Y, rcond=None)[0]
-                residuals_y = Y - Z_target @ beta_yz
-
-            # Compute correlation between residuals
-            if conditional_indepence_method == "pearson":
-                r, p_value = stats.pearsonr(
-                    residuals_x.squeeze(), residuals_y.squeeze()
-                )
-            else:
-                r, p_value = spearmanr(residuals_x, residuals_y)
+        r, p_value = stats.pearsonr(residual(X, Z_source), residual(Y, Z_target))
+        if Z is not None:
+            df_resid = len(X) - np.linalg.matrix_rank(np.c_[np.ones(len(X)), Z]) - 1
+            if df_resid <= 0:
+                p_value = np.nan
+            elif abs(r) < 1:
+                p_value = 2 * stats.t.sf(abs(r) * np.sqrt(df_resid / (1 - r*r)), df_resid)
     elif conditional_indepence_method == "fisherz":
         if Z_target is not None or Z_source is not None:
             raise ValueError(
@@ -410,9 +401,7 @@ def partial_corr_test(
             raise ValueError(
                 "KCI test does not support different conditioning variables for source and target"
             )
-        kci_test = KCI_CInd(nullss=5000, approx=True)
-        # Perform the KCI test
-        p_value, r = kci_test.compute_pvalue(data_x=X, data_y=Y, data_z=Z)
+        p_value, r = _kci(X, Y, Z, 5000)
     elif conditional_indepence_method == "conditional_mi":
         r, p_value, _ = mi_pvalue(X, Y, Z, alpha=0.25)
     else:
@@ -421,6 +410,25 @@ def partial_corr_test(
         )
 
     return r, p_value
+
+
+def _kci(x, y, z, samples):
+    if z is None or z.shape[1] == 0:
+        return KCI_UInd(null_ss=samples, approx=True).compute_pvalue(x, y)
+    return KCI_CInd(nullss=samples, approx=True).compute_pvalue(x, y, z)
+
+
+def _aligned_frame(df, graph):
+    names = graph.get_node_names()
+    if not df.columns.is_unique or len(set(names)) != len(names) or set(names) != set(df):
+        raise ValueError("Graph nodes must match unique data columns")
+    return df.loc[:, names], df.columns.get_indexer(names).argsort()
+
+
+def _conditioning_columns(graph, columns, i, j):
+    if graph is None:
+        return [col for k, col in enumerate(columns) if k not in (i, j)]
+    return [columns[k] for k in get_parents_or_undirected(graph, i)[1] if k not in (i, j)]
 
 
 def compute_partial_correlation_kci(
@@ -445,6 +453,8 @@ def compute_partial_correlation_kci(
     - pvalue_matrix: numpy array representing the p-values matrix.
     - significance_matrix: numpy array indicating significant partial correlations (1 if significant, 0 otherwise).
     """
+    if known_graph is not None:
+        df, order = _aligned_frame(df, known_graph)
     n_vars = df.shape[1]
     columns = df.columns
     stat_matrix = np.zeros((n_vars, n_vars))
@@ -466,10 +476,8 @@ def compute_partial_correlation_kci(
                 node_j = known_graph.nodes[j]
                 if not known_graph.is_adjacent_to(node_i, node_j):
                     continue
-                _, Z_columns = get_parents_or_undirected(known_graph, i)
-                Z_columns = [columns[col] for col in Z_columns if col != j]
-            else:
-                Z_columns = [col for k, col in enumerate(columns) if k != i and k != j]
+            Z_columns = sorted(set(_conditioning_columns(known_graph, columns, i, j))
+                               | set(_conditioning_columns(known_graph, columns, j, i)))
             if Z_columns:
                 Z = df[Z_columns].values
             else:
@@ -478,9 +486,7 @@ def compute_partial_correlation_kci(
             X = df.iloc[:, i].values.reshape(-1, 1)
             Y = df.iloc[:, j].values.reshape(-1, 1)
 
-            kci_test = KCI_CInd(nullss=null_ss, approx=True)
-            # Perform the KCI test
-            pvalue, test_stat = kci_test.compute_pvalue(data_x=X, data_y=Y, data_z=Z)
+            pvalue, test_stat = _kci(X, Y, Z, null_ss)
             # Store the test statistic and p-value
             stat_matrix[i, j] = test_stat
             stat_matrix[j, i] = test_stat
@@ -491,6 +497,8 @@ def compute_partial_correlation_kci(
                 significance_matrix[i, j] = 1
                 significance_matrix[j, i] = 1
 
+    if known_graph is not None:
+        return tuple(m[np.ix_(order, order)] for m in (stat_matrix, pvalue_matrix, significance_matrix))
     return stat_matrix, pvalue_matrix, significance_matrix
 
 
@@ -533,6 +541,8 @@ def compute_partial_correlations(
     - partial_corr_matrix (np.ndarray): The partial correlation matrix.
     """
 
+    if known_graph is not None:
+        df, order = _aligned_frame(df, known_graph)
     n_vars = df.shape[1]
     partial_corr_matrix = np.zeros((n_vars, n_vars))
 
@@ -549,66 +559,20 @@ def compute_partial_correlations(
         partial_corr_matrix = -precision_matrix / np.outer(d, d)
         np.fill_diagonal(partial_corr_matrix, 1)
     elif method in ["pearson", "spearman"]:
-        # Compute residuals using linear regression for pearson or spearman correlation
-        residuals = pd.DataFrame(index=df.index, columns=df.columns)
-        for source_idx, source_name in enumerate(df.columns):
-            if known_graph is not None:
-                _, predictor_node_indices = get_parents_or_undirected(
-                    known_graph, source_idx
-                )
-                node_names = list(df.columns)
-                predictors = [node_names[idx] for idx in predictor_node_indices]
-                z_source = None
-                for target_idx, target_name in enumerate(node_names):
-                    if target_idx == source_idx or not known_graph.is_adjacent_to(
-                        known_graph.nodes[source_idx], known_graph.nodes[target_idx]
-                    ):
-                        continue
-                    if predictors:
-                        predictors_without_target = [
-                            col for col in predictors if col != target_name
-                        ]
-                        if predictors_without_target:
-                            z_source = df[predictors_without_target].values
-
-                    _, target_predictors_indices = get_parents_or_undirected(
-                        known_graph, target_idx
-                    )
-                    target_predictors = [
-                        node_names[idx]
-                        for idx in target_predictors_indices
-                        if idx != source_idx
-                    ]
-                    z_target = None
-                    if target_predictors:
-                        z_target = df[target_predictors].values
-
-                    r, p = partial_corr_test(
-                        X=df[source_name],
-                        Y=df[target_name],
-                        Z=None,
-                        conditional_indepence_method=method,
-                        Z_source=z_source,
-                        Z_target=z_target,
-                    )
-                    partial_corr_matrix[source_idx, target_idx] = r
-                    partial_corr_matrix[target_idx, source_idx] = r
-
-            else:
-                predictors = [col for col in df.columns if col != source_name]
-
-                if not predictors:
-                    residuals[source_name] = df[source_name]
-                else:
-                    predictors = df[predictors].values
-                    beta = np.linalg.lstsq(predictors, df[source_name], rcond=None)[0]
-                    residuals[source_name] = df[source_name] - predictors.dot(beta)
-
-                # Compute correlations
-                if method == "pearson":
-                    partial_corr_matrix = residuals.corr(method="pearson").values
-                else:
-                    partial_corr_matrix = residuals.corr(method="spearman").values
+        for i, j in combinations(range(n_vars), 2):
+            if known_graph is not None and not known_graph.is_adjacent_to(
+                known_graph.nodes[i], known_graph.nodes[j]
+            ):
+                continue
+            left = _conditioning_columns(known_graph, df.columns, i, j)
+            right = _conditioning_columns(known_graph, df.columns, j, i)
+            r, _ = partial_corr_test(
+                df.iloc[:, i], df.iloc[:, j], Z=None,
+                conditional_indepence_method=method,
+                Z_source=df[left].values if left else None,
+                Z_target=df[right].values if right else None,
+            )
+            partial_corr_matrix[i, j] = partial_corr_matrix[j, i] = r
     elif method in ["conditional_mi", "mi"]:
         columns = df.columns
         partial_corr_matrix = np.zeros((n_vars, n_vars))
@@ -644,7 +608,7 @@ def compute_partial_correlations(
 
                 z = None
                 if z_columns:
-                    z_columns = list(set(z_columns))
+                    z_columns = sorted(set(z_columns))
                     z = df[z_columns].values
 
                 cmi = mi(x, y, z, k=3, alpha=0.25)
@@ -677,6 +641,8 @@ def compute_partial_correlations(
     # Set the diagonal to 0
     np.fill_diagonal(partial_corr_matrix, 0)
 
+    if known_graph is not None:
+        return partial_corr_matrix[np.ix_(order, order)]
     return partial_corr_matrix
 
 

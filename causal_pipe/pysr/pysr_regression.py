@@ -19,8 +19,7 @@ def _fit_pysr(X: np.ndarray,
               ) -> Tuple[Dict[str, Any], float]:
     """Fit a PySR symbolic regression model and return equation string and R^2."""
     try:
-        from pysr import PySRRegressor, jl
-        # jl.seval('import Pkg; Pkg.add("DynamicExpressions"); using DynamicExpressions')
+        from pysr import PySRRegressor
     except ImportError as exc:
         raise ImportError("PySR is required for symbolic regression causal effect estimation") from exc
 
@@ -92,11 +91,8 @@ def symbolic_regression_causal_effect(
         Graph containing directed and undirected edges.
     pysr_params : dict, optional
         Parameters for :class:`pysr.PySRRegressor`.
-    hc_orient_undirected_edges : bool, optional
-        When ``True`` (default), attempt to orient undirected edges using
-        SEM hill climbing before running PySR. When ``False``, undirected
-        edges are treated as parents for both incident nodes and no
-        orientation tests are performed.
+        Undirected neighbors enter both equations. Optional orientation is
+        performed by the pipeline before this fixed-graph estimator.
 
     Returns
     -------
@@ -107,6 +103,7 @@ def symbolic_regression_causal_effect(
         pysr_params = {}
 
     default_params = {
+        "parallelism": "serial",
         # Broad search space similar to PySR defaults
         "niterations": 200,
         "population_size": 200,
@@ -117,9 +114,10 @@ def symbolic_regression_causal_effect(
         "constraints": {"pow": (-1, 1)},
     }
     params = {**default_params, **pysr_params}
+    if "pow" not in params["binary_operators"] and "constraints" not in pysr_params:
+        params.pop("constraints")
 
     # Make a copy of the graph to avoid modifying the input
-    original_graph = graph
     graph = copy_graph(graph)
 
     nodes = graph.nodes
@@ -131,7 +129,7 @@ def symbolic_regression_causal_effect(
     df = df[node_names].copy()
 
     # When hill climbing orientation is disabled, treat undirected neighbors as parents
-    parent_names: Dict[str, List[int]] = {}
+    parent_names: Dict[str, List[str]] = {}
     for target_node in nodes:
         target_name = target_node.get_name()
         predictors, pred_indices = get_parents_or_undirected(graph, graph.node_map[target_node])

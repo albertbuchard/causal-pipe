@@ -1,10 +1,13 @@
+import os
 from pathlib import Path
+import sys
 
-import matplotlib
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    os.environ["MPLBACKEND"] = "Agg"
+
 import numpy as np
 import pandas as pd
-
-matplotlib.use("Agg")
 
 from causal_pipe.causal_discovery.static_causal_discovery import visualize_graph
 from causallearn.graph.GeneralGraph import GeneralGraph
@@ -141,7 +144,7 @@ def run_pipeline_with_resid_covariance():
             ordinal=["Ord1", "Ord2", "Ord3"],
         ),
         preprocessing_params=DataPreprocessingParams(),
-        skeleton_method=FASSkeletonMethod(),
+        skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz"),
         orientation_method=FCIOrientationMethod(),
         causal_effect_methods=[
             SEMClimbingCausalEffectMethod(
@@ -155,7 +158,8 @@ def run_pipeline_with_resid_covariance():
         study_name="example_added_covariance",
         output_path="./output/",
         show_plots=False,
-        verbose=True,
+        strict=True,
+        verbose=False,
     )
 
     pipe = CausalPipe(config)
@@ -171,10 +175,17 @@ def run_pipeline_with_resid_covariance():
         print("Final fit:", aug.get("fit_measures"))
         print("Final model string:\n", aug.get("final_model_string"))
     else:
-        print("No additional residual-covariance augmentation was needed.")
+        if not aug:
+            raise RuntimeError("Residual covariance search did not run")
+        present = any({r["Variable1"], r["Variable2"]} == {"Var0", "Ord3"}
+                      for r in sem_summary.get("residual_covariances") or [])
+        print("Pair already present in baseline." if present else
+              "No eligible pair met the search criteria. This does not prove zero covariance.")
         print("Residual covariances in the fitted model:")
         print(sem_summary.get("residual_covariances"))
         print("Fit:", sem_summary.get("fit_measures"))
+    print("MLR treats these ordinal codes as numeric. This is an exploratory fit.")
+    return pipe
 
 
 if __name__ == "__main__":

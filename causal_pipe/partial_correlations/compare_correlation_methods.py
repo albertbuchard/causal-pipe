@@ -15,7 +15,7 @@ from causal_pipe.causal_discovery.static_causal_discovery import (
 from causal_pipe.utilities.plot_utilities import plot_correlation_graph
 
 
-def _compare_correlation_methods(df):
+def _compare_correlation_methods(df, *, show=False):
     """
     Compare different correlation methods using a pandas DataFrame.
 
@@ -64,13 +64,13 @@ def _compare_correlation_methods(df):
     )
     undirected_graph = bcsl.combine_local_to_global_skeleton(bootstrap_all_edges=True)
     print("Global Skeleton (resolved):", bcsl.global_skeleton)
-    visualize_graph(undirected_graph, title="BCSL Global Skeleton", show=True)
+    visualize_graph(undirected_graph, title="BCSL Global Skeleton", show=show)
     dag = bcsl.orient_edges(method="fci")
     print("Final DAG:", dag)
-    visualize_graph(dag, title="Final DAG (BCSL FCI)", show=True)
+    visualize_graph(dag, title="Final DAG (BCSL FCI)", show=show)
     dag = bcsl.orient_edges(method="hill_climbing")
     print("Final DAG hill_climbing:", dag)
-    visualize_graph(dag, title="Final DAG (BCSL Hill Climbing)", show=True)
+    visualize_graph(dag, title="Final DAG (BCSL Hill Climbing)", show=show)
 
     graph_fci, edges_fci = fci(dataset=df.values, independence_test_method="kci")
     visualize_graph(
@@ -85,9 +85,10 @@ def _compare_correlation_methods(df):
 
     # Visualize the causal graph
     labels = df.columns.tolist()
-    visualize_causal_graph(
-        result, title=f"{method.upper()} Result, no cross-validation", labels=labels
-    )
+    if show:
+        visualize_causal_graph(
+            result, title=f"{method.upper()} Result, no cross-validation", labels=labels, show=True
+        )
 
     partial_corr_matrix_corrected, sepsets = compute_partial_correlations_corrected(
         df, method="glasso", refine_sepsets=False

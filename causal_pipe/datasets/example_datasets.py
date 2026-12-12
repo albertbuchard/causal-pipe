@@ -45,9 +45,10 @@ def create_true_causal_graph_easy() -> GeneralGraph:
     return graph
 
 
-def get_easy_df(n_samples):
+def get_easy_df(n_samples, *, show=False, output_path=None):
     true_graph = create_true_causal_graph_easy()
-    visualize_graph(true_graph, title="True Causal Graph (EASY)", show=True)
+    if show or output_path:
+        visualize_graph(true_graph, title="True Causal Graph (EASY)", show=show, output_path=output_path)
 
     # Independent variables
     Var1 = np.random.normal(0, 1, n_samples)
@@ -109,7 +110,7 @@ def create_true_causal_graph_medium() -> GeneralGraph:
     return graph
 
 
-def get_medium_df(n_samples):
+def get_medium_df(n_samples, *, show=False, output_path=None):
     """
     Generate a DataFrame for the medium dataset with the structure as per the
     medium causal graph.
@@ -122,7 +123,8 @@ def get_medium_df(n_samples):
     """
 
     true_graph = create_true_causal_graph_medium()
-    visualize_graph(true_graph, title="True Causal Graph (MEDIUM)", show=True)
+    if show or output_path:
+        visualize_graph(true_graph, title="True Causal Graph (MEDIUM)", show=show, output_path=output_path)
 
     # Independent variables
     Var1 = np.random.normal(0, 1, n_samples)  # Independent Var1
@@ -213,7 +215,7 @@ def create_true_causal_graph_hard() -> GeneralGraph:
     return graph
 
 
-def get_hard_dataset(n_samples):
+def get_hard_dataset(n_samples, *, show=False, output_path=None):
     # Generate synthetic data for testing
     np.random.seed(42)
 
@@ -222,7 +224,8 @@ def get_hard_dataset(n_samples):
     # Define True Causal Graph with a latent confounder U affecting Var0 and Var1
     # Note: U is latent and not included in the observed data
     true_graph = create_true_causal_graph_hard()
-    visualize_graph(true_graph, title="True Causal Graph (HARD)", show=True)
+    if show or output_path:
+        visualize_graph(true_graph, title="True Causal Graph (HARD)", show=show, output_path=output_path)
 
     # Latent confounder (not included in the dataset directly)
     # Assume there's a latent variable U that affects Var0 and Var1

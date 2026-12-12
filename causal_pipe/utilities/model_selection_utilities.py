@@ -55,64 +55,6 @@ def chi2_model_fit_significantly_different(original_model, neighbor_model, alpha
         return False
 
 
-def vuong_test(logL1, logL2, n_params1, n_params2, n_samples):
-    """
-    Perform the Vuong test to compare two non-nested models with the same degrees of freedom.
-    This test gives a p-value based on the log-likelihoods, even if df_diff = 0.
-
-    Parameters:
-    ----------
-    logL1 : float
-        Log-likelihood of model 1.
-    logL2 : float
-        Log-likelihood of model 2.
-    n_params1 : int
-        Number of parameters in model 1.
-    n_params2 : int
-        Number of parameters in model 2.
-    n_samples : int
-        Number of observations or samples in the dataset.
-
-    Returns:
-    -------
-    dict
-        A dictionary containing:
-            - 'z_stat': The z-statistic for the Vuong test.
-            - 'p_value': The p-value associated with the z-statistic.
-            - 'better_model': Indicates which model fits better ("Model 1", "Model 2", or "Indeterminate").
-            - 'logL1': Log-likelihood of Model 1.
-            - 'logL2': Log-likelihood of Model 2.
-    """
-    # Compute the log-likelihood ratio
-    logL_diff = logL2 - logL1
-
-    # Calculate the variance of the log-likelihood ratio (correcting for number of parameters)
-    correction = (n_params2 - n_params1) / n_samples
-    var_logL = np.abs(logL_diff) / n_samples
-
-    # Compute the z-statistic
-    z_stat = (logL_diff - correction) / np.sqrt(var_logL)
-
-    # Compute the two-sided p-value from the z-statistic
-    p_value = 2 * (1 - norm.cdf(np.abs(z_stat)))
-
-    # Determine which model is better based on the z-statistic
-    if z_stat > 1.96:
-        better_model = "Model 2"
-    elif z_stat < -1.96:
-        better_model = "Model 1"
-    else:
-        better_model = "Indeterminate (neither model is significantly better)"
-
-    return {
-        "z_stat": z_stat,
-        "p_value": p_value,
-        "better_model": better_model,
-        "logL1": logL1,
-        "logL2": logL2,
-    }
-
-
 def vuong_test(logL_per_obs_model1, logL_per_obs_model2):
     """
     Perform the Vuong test to compare two non-nested models using per-observation log-likelihoods.

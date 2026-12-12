@@ -1,5 +1,13 @@
 """Hard temporal example: two lags, latent traits, and multiple pathways."""
 
+import os
+from pathlib import Path
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    os.environ["MPLBACKEND"] = "Agg"
+
 import numpy as np
 import pandas as pd
 from typing import Optional
@@ -30,7 +38,7 @@ except ImportError:
 
 def generate_temporal_hard_panel(
     n_subjects: int = 120,
-    n_timepoints: int = 12,
+    n_timepoints: int = 24,
     seed: int = 42,
 ) -> pd.DataFrame:
     """Generate panel data with latent subject traits and lag-1/lag-2 effects."""
@@ -139,6 +147,12 @@ def create_true_temporal_graph_hard() -> GeneralGraph:
         ("symptom__lag1", "outcome__t"),
         ("recovery__lag2", "outcome__t"),
     ]
+    # Same-time effects occur at every observed wave, including the oldest.
+    true_edges.append(("exposure__lag2", "load__lag2"))
+    # Include the same generating relations one wave earlier when observable.
+    true_edges += [(source.replace("__lag1", "__lag2").replace("__t", "__lag1"),
+                    target.replace("__t", "__lag1"))
+                   for source, target in true_edges if not source.endswith("__lag2")]
     for source, target in true_edges:
         graph.add_edge(Edge(nodes[source], nodes[target], Endpoint.TAIL, Endpoint.ARROW))
 
@@ -186,7 +200,8 @@ def build_temporal_hard_config(
         study_name="temporal_hard_dataset",
         output_path=output_path,
         show_plots=show_plots,
-        verbose=True,
+        verbose=False,
+        strict=True,
         seed=seed,
     )
 
@@ -198,21 +213,27 @@ def run_temporal_hard_example(config: Optional[CausalPipeConfig] = None) -> Caus
     data = generate_temporal_hard_panel(seed=config.seed)
 
     true_graph = create_true_temporal_graph_hard()
-    save_true_graph(
-        true_graph,
-        title="True Temporal Graph (HARD)",
-        output_path=config.output_path,
-        filename="temporal_hard_true_graph.png",
-    )
+    if config.save_plots:
+        save_true_graph(
+            true_graph,
+            title="True Temporal Graph (HARD)",
+            output_path=config.output_path,
+            filename="temporal_hard_true_graph.png",
+        )
 
     pipe = CausalPipe(config)
     pipe.run_pipeline(data)
 
+    print("Lag-1 self edges were required, so they are not independent discovery evidence.")
     print("\nTemporal metadata:")
     print(pipe.temporal_metadata)
     print_causal_effect_summary(
         pipe,
+        true_graph=true_graph,
         expected_edges=[
+            "load__lag2 -> symptom__t",
+            "recovery__lag2 -> outcome__t",
+            "exposure__lag2 -> exposure__t",
             "load__lag2 -> load__lag1",
             "outcome__lag2 -> outcome__lag1",
             "recovery__lag2 -> stress__lag1",

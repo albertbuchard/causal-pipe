@@ -10,7 +10,7 @@ from causallearn.graph.GeneralGraph import GeneralGraph
 
 from causal_pipe.hill_climber.hill_climber import ScoreFunction, GraphHillClimber
 from causal_pipe.pysr.pysr_helpers import SimulatorConfig
-from causal_pipe.pysr.cyclic_scm import fit_simulate_and_score
+from causal_pipe.pysr.cyclic_scm import SimulationError, fit_simulate_and_score
 from causal_pipe.pysr.pysr_regression import symbolic_regression_causal_effect
 from causal_pipe.pysr.pysr_utilities import PySRFitterType
 from causal_pipe.utilities.graph_utilities import get_neighbors_general_graph
@@ -32,6 +32,7 @@ class PySRScore(ScoreFunction):
         fitter: Optional[PySRFitterType] = None,
         pysr_params: Optional[Dict[str, Any]] = None,
         out_dir: Optional[str] = None,
+        simulator_config: Optional[SimulatorConfig] = None,
     ):
         """
         Initializes the PySRScore with data and scoring parameters.
@@ -66,6 +67,7 @@ class PySRScore(ScoreFunction):
         self.return_metrics = return_metrics
         self.fitter = fitter or symbolic_regression_causal_effect
         self.pysr_params = pysr_params or {}
+        self.simulator_config = simulator_config
         self.out_dir = out_dir
         if self.out_dir:
             os.makedirs(self.out_dir, exist_ok=True)
@@ -91,9 +93,12 @@ class PySRScore(ScoreFunction):
         Dict[str, Any]
             A dictionary containing the score and additional metrics.
         """
-        results = self.exhaustive_results(
-            model_1, model_2=model_2
-        )
+        try:
+            results = self.exhaustive_results(model_1, model_2=model_2)
+        except SimulationError as exc:
+            warnings.warn(f"Rejected candidate: {exc}")
+            return {"score": -np.inf, "is_better_model": NO_BETTER_MODEL,
+                    "rejected": str(exc)}
 
         if not results:
             # Assign a very low score if the model fitting failed
@@ -153,7 +158,7 @@ class PySRScore(ScoreFunction):
         else:
             df = pd.DataFrame(self.data, columns=self.var_names)
 
-        sim_cfg = SimulatorConfig(
+        sim_cfg = self.simulator_config or SimulatorConfig(
             noise_kind="gaussian",  # use 'bootstrap' if you want empirical tails
             alpha=0.3, tol=1e-6, max_iter=500, restarts=2,
             standardized_init=False, seed=0,
@@ -181,13 +186,16 @@ class PySRScore(ScoreFunction):
             return results
 
         # Model 2 (comparison)
-        _, diag2, meta2 = fit_simulate_and_score(
-            df=df,
-            graph=model_2,
-            fitter=self.fitter or symbolic_regression_causal_effect,
-            pysr_params=self.pysr_params or {},
-            sim_cfg=sim_cfg,
-        )
+        try:
+            _, diag2, meta2 = fit_simulate_and_score(
+                df=df, graph=model_2, fitter=self.fitter,
+                pysr_params=self.pysr_params, sim_cfg=sim_cfg,
+            )
+        except SimulationError as exc:
+            warnings.warn(f"Rejected comparison graph: {exc}")
+            results.update(is_better_model=BETTER_MODEL_1,
+                           comparison_results={"model_2_rejected": str(exc)})
+            return results
 
         # Decide which is better per estimator
         if self.estimator == PySREstimatorEnum.PSEUDOLIKELIHOOD:
@@ -225,6 +233,7 @@ def search_best_graph_climber_pysr(
     respect_pag: bool = True,
     pysr_params=None,
     out_dir: Optional[str] = None,
+    simulator_config: Optional[SimulatorConfig] = None,
 ) -> Tuple[GeneralGraph, Dict[str, Any]]:
     """
     Searches for the best graph structure using hill-climbing based on PySR Cyclic SCM fitting.
@@ -261,7 +270,8 @@ def search_best_graph_climber_pysr(
         estimator=estimator,
         return_metrics=True,
         pysr_params=pysr_params,
-        out_dir=out_dir
+        out_dir=out_dir,
+        simulator_config=simulator_config,
     )
     # Initialize the hill climber with the score function and neighbor generation function
     hill_climber = GraphHillClimber(

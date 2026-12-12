@@ -5,7 +5,6 @@ import numpy as np
 import pandas as pd
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import SimpleImputer, IterativeImputer
-from statsmodels.imputation.mice import MICEData
 
 def convert_to_nullable_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -87,9 +86,7 @@ def pandas_to_r_df_with_factors(
     Tuple[Any, Dict[str, Dict[int, str]]]
         A tuple containing the R data.frame and a dictionary of original category mappings.
     """
-    from rpy2.robjects import pandas2ri
-
-    pandas2ri.activate()
+    from rpy2.robjects import default_converter, pandas2ri, conversion
 
     # Ensure that categorical columns are of dtype 'category'
     df = df.copy()
@@ -97,18 +94,19 @@ def pandas_to_r_df_with_factors(
     # Replace all np.nan or null with pd.NA
     df = df.where(pd.notnull(df), pd.NA)
 
-    all_categorical_cols = []
     original_categories = {}
 
     for col in df.columns:
         if df[col].dtype == "object":
             df[col] = df[col].astype("category")
         if isinstance(df[col].dtype, pd.CategoricalDtype):
-            all_categorical_cols.append(col)
             original_categories[col] = create_code_to_label_map(df[col], start_from=1)
 
-    # Convert pandas DataFrame to R data.frame
-    r_df = pandas2ri.py2rpy(df)
+            # R factors require string levels, including for ordinal numeric codes.
+            df[col] = df[col].cat.rename_categories([str(i) for i in original_categories[col]])
+
+    with conversion.localconverter(default_converter + pandas2ri.converter):
+        r_df = conversion.py2rpy(df)
 
     return r_df, original_categories
 
@@ -143,20 +141,14 @@ def r_mice_impute(
     List[pd.DataFrame]
         A list of imputed pandas DataFrames.
     """
-    from rpy2.robjects import r, pandas2ri
+    from rpy2.robjects import r, pandas2ri, default_converter, conversion
     from rpy2.robjects.packages import importr
     from rpy2.robjects.vectors import StrVector
     import rpy2.robjects.packages as rpackages
 
-    pandas2ri.activate()
-
-    # Import necessary R packages
-    utils = rpackages.importr("utils")
-    base = rpackages.importr("base")
-
     # Import mice package
     if not rpackages.isinstalled("mice"):
-        utils.install_packages("mice")
+        raise ImportError("Install the R package mice before running imputation")
     mice = importr("mice")
 
     # Set seed in R
@@ -177,12 +169,12 @@ def r_mice_impute(
         # Get the i-th completed dataset
         complete_data = mice.complete_mids(imp, action=i)
         # Convert R dataframe to pandas DataFrame
-        df_imputed = pandas2ri.rpy2py(complete_data)
-        if original_categories is not None:
-            for col in original_categories:
-                df_imputed[col] = pd.Categorical(
-                    df_imputed[col]
-                ).rename_categories(original_categories[col])
+        with conversion.localconverter(default_converter + pandas2ri.converter):
+            df_imputed = conversion.rpy2py(complete_data)
+        for col, mapping in (original_categories or {}).items():
+            df_imputed[col] = pd.Categorical(df_imputed[col]).rename_categories(
+                {str(i): label for i, label in mapping.items()}
+            )
         imputed_dfs.append(df_imputed)
 
     return imputed_dfs
@@ -243,24 +235,32 @@ def perform_multiple_imputation(
     # Create a copy of the DataFrame to avoid modifying the original
     imputed_df = scores_df_clean.copy()
 
-    if method == "mice" and not r_mice and categorical_cols is not None:
-        warnings.warn("Using R mice package for imputation of categorical columns.")
-        r_mice = True
+    categorical_cols = list(categorical_cols or [])
+    impute_cols = [col for col in impute_cols if col not in full_obs_cols]
+    if not impute_cols:
+        return [imputed_df]
+    if imputed_df[impute_cols].isna().all().any():
+        raise ValueError("Cannot impute an entirely missing variable")
+    if method == "mice" and not r_mice and categorical_cols:
+        raise ValueError("Categorical MICE requires use_r_mice=True")
+    if method == "simple":
+        categorical = [c for c in (categorical_cols or []) if c in impute_cols]
+        numeric = [c for c in impute_cols if c not in categorical]
+        for group, strategy in ((categorical, "most_frequent"), (numeric, "mean")):
+            if group:
+                imputed_df[group] = SimpleImputer(strategy=strategy).fit_transform(imputed_df[group])
+        return [imputed_df]
 
     if r_mice:
         # Use R mice package for imputation
-        from rpy2.robjects.packages import importr
         import rpy2.robjects.packages as rpackages
 
-        utils = rpackages.importr("utils")
-
-        # Ensure the R 'mice' package is installed
         if not rpackages.isinstalled("mice"):
-            utils.install_packages("mice")
+            raise ImportError("Install the R package mice before running imputation")
 
         # Combine full_obs_cols and impute_cols
         cols_to_use = full_obs_cols + impute_cols
-        data_for_imputation = imputed_df[cols_to_use]
+        data_for_imputation = imputed_df[cols_to_use].copy()
 
         # Convert categorical columns to 'category' dtype
         if categorical_cols is not None:
@@ -298,7 +298,14 @@ def perform_multiple_imputation(
 
         # Ensure the imputed DataFrame has the correct data types
         for i, idf in enumerate(imputed_dfs):
-            for col in categorical_cols or []:
+            idf.index = data_for_imputation.index
+            if idf[impute_cols].isna().any().any():
+                raise ValueError("R mice left missing observations; review its predictors")
+            completed = imputed_df.copy()
+            for col in impute_cols:
+                completed[col] = idf[col]
+            imputed_dfs[i] = completed
+            for col in categorical_cols:
                 if not isinstance(idf[col].dtype, pd.CategoricalDtype):
                     raise ValueError(
                         f"Column '{col}' is not of categorical dtype after imputation. Something went wrong."
@@ -307,54 +314,11 @@ def perform_multiple_imputation(
         # Return the list of imputed DataFrames
         return imputed_dfs
 
-    else:
-        # Continue with existing method using Python's MICE implementation
-        if categorical_cols is not None:
-            if method == "mice":
-                for col in categorical_cols:
-                    imputed_df[col] = imputed_df[col].astype("category")
-                imputation_data = imputed_df[full_obs_cols + impute_cols]
-                mice_data = MICEData(imputation_data)
-                for _ in range(10):  # Number of iterations, adjust as needed
-                    mice_data.update_all()
-                imputed_df = mice_data.data.copy()
-
-            elif method == "simple":
-                # Use SimpleImputer for categorical data
-                cat_imputer = SimpleImputer(strategy="most_frequent")
-                imputed_df[categorical_cols] = cat_imputer.fit_transform(
-                    imputed_df[categorical_cols]
-                )
-
-                # For numerical columns, use IterativeImputer
-                numerical_cols = [
-                    col for col in impute_cols if col not in categorical_cols
-                ]
-                if numerical_cols:
-                    num_imputer = IterativeImputer(
-                        random_state=0,
-                        max_iter=10,
-                        sample_posterior=True,
-                        keep_empty_features=True,
-                    )
-                    imputation_data = imputed_df[full_obs_cols + numerical_cols]
-                    imputed_data = num_imputer.fit_transform(imputation_data)
-                    imputed_df[numerical_cols] = imputed_data[:, len(full_obs_cols) :]
-
-        else:
-            # If no categorical columns, use IterativeImputer for numerical data
-            imputation_data = imputed_df[full_obs_cols + impute_cols]
-            imputer = IterativeImputer(
-                random_state=0,
-                max_iter=10,
-                sample_posterior=True,
-                keep_empty_features=True,
-            )
-            imputed_data = imputer.fit_transform(imputation_data)
-            imputed_df[impute_cols] = imputed_data[:, len(full_obs_cols) :]
-
-        # Return the DataFrame with imputed columns
-        return [imputed_df]
+    imputer = IterativeImputer(random_state=0, max_iter=10, sample_posterior=True,
+                               keep_empty_features=True)
+    columns = full_obs_cols + impute_cols
+    imputed_df[impute_cols] = imputer.fit_transform(imputed_df[columns])[:, len(full_obs_cols):]
+    return [imputed_df]
 
 def generate_simulated_data(n_samples: int = 1000, random_state: int = 42) -> pd.DataFrame:
     """

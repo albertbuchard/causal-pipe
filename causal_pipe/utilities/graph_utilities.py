@@ -34,12 +34,8 @@ def set_undirected_edges(graph, edges):
 
 
 def copy_graph(graph: GeneralGraph) -> GeneralGraph:
-    nodes = graph.get_nodes()
-    copied_graph = GeneralGraph(nodes=nodes)
-    edges = graph.get_graph_edges()
-    for edge in edges:
-        copied_graph.add_edge(edge)
-    return copied_graph
+    # Round-tripping edges through add_edge can lose a reversed circle-tail.
+    return copy.deepcopy(graph)
 
 
 def convert_general_graph_to_prior_knowledge(general_graph: GeneralGraph) -> np.ndarray:
@@ -190,6 +186,15 @@ def edge_a_is_not_an_ancestor_b(edge: Edge) -> bool:
     """
     # Enpoint.CIRCLE -> Endpoint.ARROW
     return edge.endpoint2 == Endpoint.CIRCLE and edge.endpoint1 == Endpoint.ARROW
+
+
+def _pag_directions(edge):
+    """Possible directed completions respecting marks on the actual edge nodes."""
+    a, b = edge.get_node1(), edge.get_node2()
+    if edge.endpoint1 != Endpoint.ARROW and edge.endpoint2 != Endpoint.TAIL:
+        yield a, b
+    if edge.endpoint2 != Endpoint.ARROW and edge.endpoint1 != Endpoint.TAIL:
+        yield b, a
 
 
 def edge_has_circle_endpoint(edge: Edge) -> bool:
@@ -494,52 +499,12 @@ def get_neighbors_general_graph(
                 if is_fully_oriented(edge):
                     continue
 
-                if both_circles(edge):
-                    neighbor_graph_1 = copy_graph(general_graph)
-                    neighbor_graph_1.remove_edge(edge)
-                    neighbor_graph_1.add_edge(get_directed_edge(node_i, node_j))
-                    neighbors.append(neighbor_graph_1)
-                    switched_edges.append(edge)
-
-                    neighbor_graph_2 = copy_graph(general_graph)
-                    neighbor_graph_2.remove_edge(edge)
-                    neighbor_graph_2.add_edge(get_directed_edge(node_j, node_i))
-                    neighbors.append(neighbor_graph_2)
-                    switched_edges.append(edge)
-                    continue
-
-                if edge.endpoint1 == Endpoint.CIRCLE and edge.endpoint2 == Endpoint.ARROW:
+                for source, target in _pag_directions(edge):
                     neighbor_graph = copy_graph(general_graph)
                     neighbor_graph.remove_edge(edge)
-                    neighbor_graph.add_edge(get_directed_edge(node_i, node_j))
+                    neighbor_graph.add_edge(get_directed_edge(source, target))
                     neighbors.append(neighbor_graph)
                     switched_edges.append(edge)
-                    continue
-
-                if edge.endpoint1 == Endpoint.ARROW and edge.endpoint2 == Endpoint.CIRCLE:
-                    neighbor_graph = copy_graph(general_graph)
-                    neighbor_graph.remove_edge(edge)
-                    neighbor_graph.add_edge(get_directed_edge(node_j, node_i))
-                    neighbors.append(neighbor_graph)
-                    switched_edges.append(edge)
-                    continue
-
-                if edge.endpoint1 == Endpoint.CIRCLE and edge.endpoint2 == Endpoint.TAIL:
-                    neighbor_graph = copy_graph(general_graph)
-                    neighbor_graph.remove_edge(edge)
-                    neighbor_graph.add_edge(get_directed_edge(node_j, node_i))
-                    neighbors.append(neighbor_graph)
-                    switched_edges.append(edge)
-                    continue
-
-                if edge.endpoint1 == Endpoint.TAIL and edge.endpoint2 == Endpoint.CIRCLE:
-                    neighbor_graph = copy_graph(general_graph)
-                    neighbor_graph.remove_edge(edge)
-                    neighbor_graph.add_edge(get_directed_edge(node_i, node_j))
-                    neighbors.append(neighbor_graph)
-                    switched_edges.append(edge)
-                    continue
-
             else:
                 is_directed = is_edge_directed(edge)
 
@@ -642,25 +607,11 @@ def unify_edge_types_directed_undirected(graph: GeneralGraph) -> GeneralGraph:
             edge = graph.get_edge(node_i, node_j)
             if edge is None:
                 continue
-            is_directed_i_j = graph.is_directed_from_to(
-                node_i, node_j
-            ) or edge_b_is_not_an_ancestor_a(edge)
-            is_directed_j_i = graph.is_directed_from_to(
-                node_j, node_i
-            ) or edge_a_is_not_an_ancestor_b(edge)
-            is_directed = is_directed_i_j or is_directed_j_i
-            if is_directed:
-                graph.remove_edge(edge)
-                if edge.endpoint1 == Endpoint.TAIL and edge.endpoint2 == Endpoint.ARROW:
-                    graph.add_edge(get_directed_edge(edge.node1, edge.node2))
-                elif edge.endpoint1 == Endpoint.ARROW and edge.endpoint2 == Endpoint.TAIL:
-                    graph.add_edge(get_directed_edge(edge.node2, edge.node1))
-                elif is_directed_i_j:
-                    graph.add_edge(get_directed_edge(node_i, node_j))
-                else:
-                    graph.add_edge(get_directed_edge(node_j, node_i))
+            directions = list(_pag_directions(edge))
+            graph.remove_edge(edge)
+            if len(directions) == 1:
+                graph.add_edge(get_directed_edge(*directions[0]))
             else:
-                graph.remove_edge(edge)
                 graph.add_edge(get_bidirected_edge(node_i, node_j))
     return graph
 

@@ -32,7 +32,7 @@
 - **Edge Orientation:** Orient edges in the skeleton using algorithms such as Fast Causal Inference (`FCI`) or Hill Climbing.
 - **Causal Effect Estimation:** Estimate causal effects using methods such as Partial Pearson/Spearman correlations, Conditional Mutual Information (`MI`), Kernel Conditional Independence (`KCI`), Structural Equation Modeling (`SEM`), hill-climbing SEM, and PySR-based symbolic regression that learns nonlinear structural equations and can score cyclic models via pseudo-likelihood or MMD².
 - **Visualization:** Generate and save visualizations for correlation graphs, skeletons, oriented graphs, and SEM results.
-- **Modular Configuration:** Easily configure different aspects of the pipeline through dataclasses, allowing for flexible and customizable causal discovery workflows.
+- **Modular Configuration:** Easily configure different aspects of the pipeline through models, allowing for flexible and customizable causal discovery workflows.
 - **Integration with R:** Utilize R's `lavaan` package for advanced Structural Equation Modeling directly within Python using `rpy2`.
 
 ## Installation
@@ -45,27 +45,17 @@ pip install causal-pipe
 
 ### Dependencies
 
-CausalPipe relies on several Python and R packages. Ensure that you have the following dependencies installed:
+For the code in this checkout, use Python 3.10 and `python -m pip install -e .`. Install R before rpy2, Graphviz for PNG files, and the R packages `lavaan` and `dplyr` for SEM or mediation. See [installation](docs/installation.md) for MICE, model comparison, Julia/PySR and headless setup.
 
-- **Python 3.9.6 or higher**
-- **R:** Required for Structural Equation Modeling (`lavaan`) and multiple imputation (`mice`).
-- **Python Packages:**
-  - `numpy>=1.18.0`
-  - `scipy>=1.4.0`
-  - `scikit-learn>=0.22.0`
-  - `causal-learn==0.1.3.8`
-  - `bcsl-python==0.8.0`
-  - `rpy2==3.5.16`
-  - `npeet-plus==0.2.0`
-  - `networkx==3.2.1`
-  - `pandas==2.2.3`
-  - `factor_analyzer==0.5.1`
+**Interpreting previous results:** see [validation and migration](docs/validation.md) for changes to graph labels, raw path coefficients, serial indirect effects, panel intervals and simulation scores.
 
 ## Quick Start
 
 ### 1. Configuration
 
-Begin by defining the configuration for your causal discovery pipeline using the `CausalPipeConfig` dataclass. This includes specifying variable types, preprocessing parameters, skeleton identification methods, edge orientation methods, and causal effect estimation methods.
+[Run the complete quickstart](docs/quickstart.md) for a reproducible static fit, then see [temporal analysis](docs/temporal.md) and [mediation](docs/mediation.md). Graph-conditioned association matrices do not establish intervention effects. Runs are headless by default. Use `strict=True` in scripts and inspect `pipe.output_path` for the current run manifest.
+
+Begin by defining the configuration for your causal discovery pipeline using the `CausalPipeConfig` model. This includes specifying variable types, preprocessing parameters, skeleton identification methods, edge orientation methods, and causal effect estimation methods.
 
 ```python
 from causal_pipe.pipe_config import (
@@ -76,18 +66,20 @@ from causal_pipe.pipe_config import (
     FCIOrientationMethod,
     PearsonCausalEffectMethod,
     SEMCausalEffectMethod,
+    BCSLSkeletonMethod,
+    HillClimbingOrientationMethod,
 )
 
 # Define preprocessing parameters
 preprocessor_params = DataPreprocessingParams(
-    cat_to_codes=False,
+    cat_to_codes=True,
     standardize=True,
     # keep_only_correlated_with=None,
-    # filter_method="mi",
+    # filter_method="mutual_info",
     # filter_threshold=0.1,
-    handling_missing="impute",
+    handling_missing="drop",
     imputation_method="mice",
-    use_r_mice=True,
+    use_r_mice=False,
     full_obs_cols=None,
 )
 
@@ -102,17 +94,18 @@ variable_types = VariableTypes(
 config = CausalPipeConfig(
     variable_types=variable_types,
     preprocessing_params=preprocessor_params,
-    skeleton_method=FASSkeletonMethod(),
+    skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz"),
     orientation_method=FCIOrientationMethod(),
     causal_effect_methods=[PearsonCausalEffectMethod()],
     study_name="causal_analysis",
     output_path="./output",
-    show_plots=True,
-    verbose=True,
+    show_plots=False,
+    strict=True,
+    verbose=False,
 )
 
-``` 
-CausalPipe exposes several configuration dataclasses that can be combined
+```
+CausalPipe exposes several configuration modeles that can be combined
 as needed:
 
 - **Variables & preprocessing**: `VariableTypes`, `DataPreprocessingParams` 
@@ -163,16 +156,18 @@ Below is an example demonstrating how to configure and run the full causal disco
 import numpy as np
 import pandas as pd 
 
-# Create a dummy DataFrame
+# A positive control plus unrelated variables. Integer codes for nominal
+# categories are for illustrating setup, not an ordered causal scale.
 np.random.seed(42)
+age = np.random.randint(20, 70, size=300)
 df = pd.DataFrame(
     {
-        "age": np.random.randint(20, 70, size=100),
-        "income": np.random.normal(50000, 15000, size=100),
-        "education_level": np.random.randint(1, 5, size=100),
-        "gender": np.random.choice(["Male", "Female"], size=100),
-        "diagnosis_1": np.random.randint(0, 2, size=100),
-        "diagnosis_2": np.random.randint(0, 2, size=100),
+        "age": age,
+        "income": 30000 + 600 * age + np.random.normal(0, 6000, size=len(age)),
+        "education_level": np.random.randint(1, 5, size=len(age)),
+        "gender": np.random.choice(["Male", "Female"], size=len(age)),
+        "diagnosis_1": np.random.randint(0, 2, size=len(age)),
+        "diagnosis_2": np.random.randint(0, 2, size=len(age)),
     }
 )
 
@@ -180,7 +175,7 @@ df = pd.DataFrame(
 causal_pipe.run_pipeline(df)
 
 # Access causal effects
-print("Causal Effects:", causal_pipe.causal_effects)
+print("Graph-conditioned associations:", causal_pipe.causal_effects)
 ```
 
 ### Example: Custom Configuration
@@ -206,7 +201,7 @@ config = CausalPipeConfig(
     variable_types=variable_types,
     preprocessing_params=preprocessor_params,
     skeleton_method=BCSLSkeletonMethod(
-        num_bootstrap_samples=200,
+        bootstrap_resamples=200,
         multiple_comparison_correction="fdr",
         bootstrap_all_edges=True,
         use_aee_alpha=0.05,
@@ -222,7 +217,7 @@ config = CausalPipeConfig(
     ],
     study_name="custom_causal_analysis",
     output_path="./output/custom_analysis",
-    show_plots=True,
+    show_plots=False,
     verbose=True,
 )
 
@@ -245,10 +240,10 @@ Learn nonlinear structural equations and optionally orient undirected
 edges using PySR's symbolic regression engine:
 
 ```python
-from causal_pipe.pipe_config import PYSRCausalEffectMethod
+from causal_pipe.pipe_config import PYSRCausalEffectMethodHillClimbing
 
 config.causal_effect_methods = [
-    PYSRCausalEffectMethod(hc_orient_undirected_edges=True)
+    PYSRCausalEffectMethodHillClimbing(pysr_params={"parallelism": "serial"})
 ]
 
 causal_pipe = CausalPipe(config)
@@ -272,14 +267,14 @@ config = CausalPipeConfig(
     variable_types=VariableTypes(
         continuous=["stress", "sleep", "mood"],
     ),
-    skeleton_method=FASSkeletonMethod(),
+    skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz"),
     orientation_method=FCIOrientationMethod(),
     causal_effect_methods=[PearsonCausalEffectMethod()],
     temporal_config=TemporalConfig(
         id_col="person_id",  # omit for a single time series
         time_col="week",
         lags=[1, 2],
-        within_person_center=True,
+        within_person_center=True,  # set False for a single series
     ),
     show_plots=False,
 )
@@ -301,9 +296,14 @@ returns a classification plus direct and indirect effect estimates.
 ```python
 from causal_pipe.pipe_config import MediationAnalysisConfig, MediationSpec
 
+# "data" must contain x, m and y. Start a fresh static analysis.
+config = CausalPipeConfig(variable_types=VariableTypes(continuous=["x", "m", "y"]),
+                          preprocessing_params=DataPreprocessingParams(standardize=False),
+                          skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz"),
+                          show_plots=False, strict=True)
 config.mediation_config = MediationAnalysisConfig(
     specs=[MediationSpec(treatment="x", mediators=["m"], outcome="y")],
-    bootstrap_samples=1000,
+    bootstrap_samples=1000, apply_background_knowledge=False,
 )
 
 causal_pipe = CausalPipe(config)
@@ -363,12 +363,12 @@ For any questions or suggestions, feel free to reach out:
 
 - **Visualization Outputs:** Ensure that the output directory specified in the configuration exists or is created by CausalPipe. The toolkit will save visualizations like correlation graphs, skeletons, oriented graphs, and SEM results in the specified `output_path`.
 
-- **R Package Dependencies:** Since CausalPipe integrates with R's `lavaan` and `mice` packages, make sure that R is installed on your system and that these packages are accessible. The toolkit attempts to install missing R packages automatically, but you may need to configure R's library paths or permissions accordingly.
+- **R Package Dependencies:** Since CausalPipe integrates with R's `lavaan` and `mice` packages, make sure that R is installed on your system and that these packages are accessible. Install lavaan and dplyr for SEM, nonnest2 for per-row likelihood comparisons, and mice for R imputation before running the relevant workflow.
 
 - **Error Handling:** The toolkit includes error handling to catch and report issues during data preprocessing, model fitting, and causal effect estimation. Pay attention to console outputs for any warnings or error messages that may require your attention.
 
-- **Extensibility:** CausalPipe is designed to be modular. You can extend its functionalities by adding new methods for skeleton identification, edge orientation, or causal effect estimation by creating new dataclasses and integrating them into the pipeline.
+- **Extensibility:** CausalPipe is designed to be modular. You can extend its functionalities by adding new methods for skeleton identification, edge orientation, or causal effect estimation by creating new modeles and integrating them into the pipeline.
 
-- **Performance Considerations:** Some methods, especially those involving multiple imputation or complex SEM models, can be computationally intensive. Ensure that your system has sufficient resources, and consider optimizing parameters like `num_bootstrap_samples` or `max_iter` based on your dataset's size and complexity.
+- **Performance Considerations:** Some methods, especially those involving multiple imputation or complex SEM models, can be computationally intensive. Ensure that your system has sufficient resources, and consider optimizing parameters like `bootstrap_resamples` or `max_iter` based on your dataset's size and complexity.
 
 By following this guide and leveraging the provided examples, you can effectively utilize **CausalPipe** to perform sophisticated causal discovery and analysis on your datasets.

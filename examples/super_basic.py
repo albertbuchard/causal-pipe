@@ -56,7 +56,7 @@ def compare_super_basic_dataset(config: CausalPipeConfig):
     config.variable_types = VariableTypes(continuous=["Var0", "Var1"])
 
     # Run your comparison
-    compare_pipelines(data, config=config)
+    return compare_pipelines(data, config=config, truth=true_graph)
 
 
 def create_true_causal_graph_super_basic() -> GeneralGraph:

@@ -68,7 +68,7 @@ def compare_easy_dataset(config: CausalPipeConfig):
         continuous=["Var0", "Var1", "Var2", "Var3", "Var4", "Var5"]
     )
 
-    compare_pipelines(data, config=config)
+    return compare_pipelines(data, config=config, truth=true_graph)
 
 
 def create_true_causal_graph_easy() -> GeneralGraph:

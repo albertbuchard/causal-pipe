@@ -106,7 +106,7 @@ def compare_hard_dataset(config: CausalPipeConfig):
     config.study_name = "pipe_hard_dataset"
 
     # Plot all methods with the true causal graph
-    compare_pipelines(data, config=config)
+    return compare_pipelines(data, config=config, truth=true_graph)
 
 
 def create_true_causal_graph_hard() -> GeneralGraph:
@@ -162,6 +162,8 @@ def create_true_causal_graph_hard() -> GeneralGraph:
         )
         graph.add_edge(edge)
 
+    # Marginalizing the common cause U leaves a bidirected pair.
+    graph.add_edge(Edge(nodes["Var0"], nodes["Var1"], Endpoint.ARROW, Endpoint.ARROW))
     return graph
 
 

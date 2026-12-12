@@ -1,4 +1,8 @@
+import hashlib
 import logging
+import subprocess
+import uuid
+from importlib import metadata
 import os
 import traceback
 import warnings
@@ -8,6 +12,8 @@ import pandas as pd
 from bcsl.bcsl import BCSL
 from bcsl.fci import fci_orient_edges_from_graph_node_sepsets
 from causallearn.graph.GeneralGraph import GeneralGraph
+from causallearn.graph.Edge import Edge
+from causallearn.graph.Endpoint import Endpoint
 from causallearn.utils.FAS import fas
 from causallearn.utils.cit import CIT
 
@@ -31,6 +37,7 @@ from causal_pipe.causal_discovery.bootstrap_utils import make_graph
 from causal_pipe.temporal import (
     clone_background_knowledge,
     expand_temporal_data,
+    temporal_sampling_frame,
     merge_temporal_background_knowledge,
 )
 from causal_pipe.utilities.graph_utilities import (
@@ -44,6 +51,7 @@ from causal_pipe.utilities.graph_utilities import (
 from causal_pipe.utilities.plot_utilities import plot_correlation_graph
 from causal_pipe.pysr.pysr_regression import symbolic_regression_causal_effect
 from causal_pipe.pysr.cyclic_scm import CyclicSCMSimulator
+from causal_pipe.pysr.pysr_helpers import SimulatorConfig
 from causal_pipe.mediation import run_mediation_analysis_for_pipe
 from .pipe_config import (
     CausalPipeConfig,
@@ -102,6 +110,9 @@ class CausalPipe:
         self.skeleton_method = config.skeleton_method
         self.orientation_method = config.orientation_method
         self.temporal_config = config.temporal_config
+        if self.temporal_config and not (isinstance(self.skeleton_method, FASSkeletonMethod)
+                                         and isinstance(self.orientation_method, FCIOrientationMethod)):
+            raise NotImplementedError("Temporal discovery requires FAS and FCI")
         self.causal_effect_methods = [
             self._convert_causal_effect_method(m)
             for m in (config.causal_effect_methods or [])
@@ -111,12 +122,12 @@ class CausalPipe:
         self.show_plots = config.show_plots
         self.study_name = config.study_name
         self.root_output_folder = config.output_path
-        self.output_path = os.path.join(self.root_output_folder, self.study_name)
+        if not self.study_name or self.study_name in (".", "..") or os.path.basename(self.study_name) != self.study_name:
+            raise ValueError("study_name must be a single directory name")
+        self._study_path = os.path.join(self.root_output_folder, self.study_name)
+        self.output_path = self._study_path
         self.verbose = config.verbose
         self.seed = config.seed
-
-        # Set random seed
-        set_seed_python_and_r(self.seed)
 
         # Create output directory
         os.makedirs(self.output_path, exist_ok=True)
@@ -124,7 +135,86 @@ class CausalPipe:
         # Set up logging
         self._setup_logging()
 
-        # Placeholders for intermediate results
+        self._reset_run()
+
+    def _start_run(self, frame):
+        self._reset_run()
+        self.manifest = {}
+        self.run_id = uuid.uuid4().hex
+        self.output_path = self._study_path
+        # Keep the first run's historical layout. Never mix files from retries.
+        try:
+            if os.listdir(self._study_path):
+                raise FileExistsError
+            with open(os.path.join(self._study_path, "run_manifest.json"), "x") as handle:
+                handle.write("{}")
+        except FileExistsError:
+            self.output_path = os.path.join(self._study_path, "runs", self.run_id)
+            os.makedirs(self.output_path, exist_ok=False)
+        self._setup_logging()
+        set_seed_python_and_r(self.seed)
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=os.path.dirname(__file__),
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            revision = None
+        import platform
+        versions = {"python": platform.python_version()}
+        for package in ("causal-pipe", "numpy", "scipy", "pandas", "causal-learn",
+                        "bcsl-python", "rpy2", "pysr", "pydantic"):
+            try:
+                versions[package] = metadata.version(package)
+            except metadata.PackageNotFoundError:
+                continue
+        try:
+            from rpy2 import robjects as ro
+            versions["R"] = str(ro.r("R.version.string")[0])
+            for package in ("lavaan", "mice", "dplyr", "nonnest2"):
+                version = ro.r(f"tryCatch(as.character(packageVersion('{package}')), error=function(e) '')")[0]
+                if version:
+                    versions[package] = str(version)
+        except (ImportError, OSError, RuntimeError):
+            pass
+        digest = hashlib.sha256(str(list(frame.columns)).encode())
+        digest.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
+        self.manifest = {
+            "schema_version": 1, "run_id": self.run_id, "revision": revision,
+            "versions": versions, "config": self.config.model_dump(), "warnings": [],
+            "data_sha256": digest.hexdigest(), "n_input": len(frame),
+        }
+        self._record_stage("preprocessing")
+
+    def _record_stage(self, stage):
+        if not hasattr(self, "manifest"):
+            return
+        self.manifest.update(stage=stage, errors=[e.splitlines()[0] for e in self.errors],
+                             imposed_edges=sorted(self._imposed_edges))
+        if self.preprocessed_data is not None:
+            self.manifest.update(n_analysis=len(self.preprocessed_data),
+                                 variables=list(self.preprocessed_data.columns))
+        if self.directed_graph is not None:
+            self.manifest["graph"] = self.directed_graph
+        dump_json_to(self.manifest, os.path.join(self.output_path, "run_manifest.json"))
+
+    def _render(self, renderer, *args, **kwargs):
+        if not self.config.save_plots:
+            kwargs["output_path"] = None
+        if kwargs.get("show") or kwargs.get("output_path"):
+            renderer(*args, **kwargs)
+
+    def _reset_run(self):
+        """Invalidate every result when a new dataset is supplied."""
+        self.errors = []
+        self.variable_types = self.base_variable_types.model_copy(deep=True)
+        self.filtered_variables = []
+        self.fas_edge_probabilities = {}
+        self.best_graph_with_fas_bootstrap = None
+        self.temporal_resampling = None
+        self._mediation_background_knowledge_application = None
+        self._required_edges = set()
+        self._imposed_edges = set()
         self.preprocessed_data: Optional[pd.DataFrame] = None
         self.undirected_graph: Optional[GeneralGraph] = None
         self.sepsets: Dict[Tuple[int, int], Set[int]] = {}
@@ -144,7 +234,11 @@ class CausalPipe:
 
         if method.__class__ is CausalEffectMethod:
             params = dict(method.params or {})
-            common_args = {"directed": method.directed}
+            common_args = {
+                "directed": method.directed,
+                "respect_pag": params.pop("respect_pag", method.respect_pag),
+                "chain_orientation": params.pop("chain_orientation", method.chain_orientation),
+            }
             if method.name == CausalEffectMethodNameEnum.PEARSON:
                 return PearsonCausalEffectMethod(**common_args)
             if method.name == CausalEffectMethodNameEnum.SPEARMAN:
@@ -168,11 +262,14 @@ class CausalPipe:
                         "restarts",
                         "standardized_init",
                         "hc_orient_undirected_edges",
+                        "hc_max_iter",
+                        "estimator",
                     ]
                     if k in params
                 }
+                engine_options = params.pop("pysr_params", {})
                 return PYSRCausalEffectMethod(
-                    **common_args, pysr_params=params, **known
+                    **common_args, pysr_params={**params, **engine_options}, **known
                 )
         return method
 
@@ -180,12 +277,15 @@ class CausalPipe:
         """
         Set up the logging configuration.
         """
-        self.logger = logging.getLogger(self.study_name)
+        if hasattr(self, "logger"):
+            for handler in self.logger.handlers:
+                handler.close()
+        self.logger = logging.Logger(self.study_name)
         self.logger.setLevel(logging.ERROR)
 
         # Create handlers
         log_file = os.path.join(self.output_path, "error.log")
-        file_handler = logging.FileHandler(log_file)
+        file_handler = logging.FileHandler(log_file, delay=True)
         file_handler.setLevel(logging.ERROR)
 
         console_handler = logging.StreamHandler()
@@ -197,9 +297,8 @@ class CausalPipe:
         console_handler.setFormatter(formatter)
 
         # Add handlers to the logger
-        if not self.logger.handlers:
-            self.logger.addHandler(file_handler)
-            self.logger.addHandler(console_handler)
+        self.logger.addHandler(file_handler)
+        self.logger.addHandler(console_handler)
 
     def _log_error(self, method_name: str, exception: Exception):
         """
@@ -215,6 +314,9 @@ class CausalPipe:
         )
         self.errors.append(error_msg)
         self.logger.error(error_msg)
+        self._record_stage("failed")
+        if self.config.strict:
+            raise exception
         if self.verbose:
             print(error_msg)
 
@@ -257,6 +359,7 @@ class CausalPipe:
         """
         method_name = "preprocess_data"
         try:
+            self._start_run(df)
             print("Starting data preprocessing...")
 
             # Define variable types
@@ -308,6 +411,13 @@ class CausalPipe:
                     "No variables specified in variable_types. Please define at least one variable."
                 )
 
+            if not df_prepared.columns.is_unique or len(set(all_vars)) != len(all_vars):
+                raise ValueError("Input and declared variables must be unique")
+            if self.temporal_config is None:
+                missing = set(all_vars).difference(df_prepared)
+                if missing:
+                    raise ValueError(f"Missing declared columns: {sorted(missing)}")
+                df_prepared = df_prepared[[c for c in df_prepared if c in all_vars]]
             if not self.preprocessing_params.no_preprocessing:
                 # Prepare data for mixed model
                 print("Preparing data for mixed model...")
@@ -316,7 +426,7 @@ class CausalPipe:
                     categorical_cols=nominal_vars + ordinal_vars,
                     float_cols=continuous_vars,
                     cat_to_codes=self.preprocessing_params.cat_to_codes,
-                    standardize=self.preprocessing_params.standardize,
+                    standardize=False,
                 )
                 df_prepared = df_prepared.reset_index(drop=True)
 
@@ -381,8 +491,20 @@ class CausalPipe:
                         f"- using {self.preprocessing_params.filter_method} filter."
                     )
 
+            if self.temporal_config:
+                self.temporal_resampling = temporal_sampling_frame(
+                    temporal_result, df_prepared,
+                    self.preprocessing_params.standardize and not self.preprocessing_params.no_preprocessing,
+                )
+                self.temporal_bootstrap_cluster_labels = self.temporal_resampling["labels"]
+                dump_json_to(self.temporal_metadata, os.path.join(self.output_path, "temporal_metadata.json"))
+            df_prepared = df_prepared.reset_index(drop=True)
             # Perform data validity checks
-            test_results = perform_data_validity_checks(df_prepared)
+            with warnings.catch_warnings(record=True) as diagnostics:
+                test_results = perform_data_validity_checks(df_prepared)
+            for diagnostic in diagnostics:
+                self.manifest["warnings"].append(str(diagnostic.message))
+                warnings.warn(diagnostic.message, diagnostic.category)
             if self.output_path:
                 with open(
                     os.path.join(self.output_path, "data_validity_checks.txt"), "w"
@@ -390,6 +512,7 @@ class CausalPipe:
                     f.write(f"{test_results}")
 
             self.preprocessed_data = df_prepared
+            self._record_stage("preprocessed")
             print("Data preprocessing completed.")
             return self.preprocessed_data
 
@@ -414,7 +537,8 @@ class CausalPipe:
         try:
             if df is not None:
                 print("Preprocessing data...")
-                self.preprocess_data(df)
+                if self.preprocess_data(df) is None:
+                    return None
             else:
                 if self.preprocessed_data is None:
                     raise ValueError(
@@ -445,12 +569,12 @@ class CausalPipe:
                     verbose=self.verbose,
                 )
                 self.undirected_graph = bcsl.combine_local_to_global_skeleton(
-                    bootstrap_all_edges=True
+                    bootstrap_all_edges=self.skeleton_method.bootstrap_all_edges
                 )
                 self.sepsets = bcsl.sepsets
 
                 print("Global skeleton (resolved):", bcsl.global_skeleton)
-                visualize_graph(
+                self._render(visualize_graph,
                     self.undirected_graph,
                     title="BCSL Global Skeleton",
                     show=show_plots,
@@ -470,6 +594,7 @@ class CausalPipe:
                     fas_knowledge = self._temporal_background_knowledge(
                         clone_background_knowledge(fas_knowledge), nodes=nodes
                     )
+                self._collect_required(nodes, fas_knowledge)
                 cit_method = CIT(
                     data=df.values,
                     method=self.skeleton_method.conditional_independence_method,
@@ -485,9 +610,10 @@ class CausalPipe:
                 )
                 self.undirected_graph = graph
                 self.sepsets = sepsets
+                self._enforce_required(graph, directed=False)
 
                 print("Global skeleton (FAS):", graph)
-                visualize_graph(
+                self._render(visualize_graph,
                     self.undirected_graph,
                     title="FAS Global Skeleton",
                     # labels=dict(zip(range(len(df.columns)), df.columns)),
@@ -497,6 +623,10 @@ class CausalPipe:
                     ),
                 )
                 if self.skeleton_method.bootstrap_resamples > 0:
+                    self.manifest["fas_bootstrap_seed"] = (
+                        self.seed if self.skeleton_method.bootstrap_random_state is None
+                        else self.skeleton_method.bootstrap_random_state
+                    )
                     fas_kwargs = dict(
                         alpha=self.skeleton_method.alpha,
                         depth=self.skeleton_method.depth,
@@ -509,9 +639,9 @@ class CausalPipe:
                     ) = bootstrap_fas_edge_stability(
                         df,
                         resamples=self.skeleton_method.bootstrap_resamples,
-                        random_state=self.skeleton_method.bootstrap_random_state,
+                        random_state=self.manifest["fas_bootstrap_seed"],
                         fas_kwargs=fas_kwargs,
-                        output_dir=os.path.join(self.output_path, "fas_bootstrap"),
+                        output_dir=os.path.join(self.output_path, "fas_bootstrap") if self.config.save_plots else None,
                         n_jobs=self.skeleton_method.n_jobs,
                         bootstrap_unit=(
                             self.temporal_bootstrap_unit
@@ -527,7 +657,7 @@ class CausalPipe:
                     prob_graph, edges_with_probabilities = add_edge_probabilities_to_graph(
                         self.undirected_graph, oriented_probs
                     )
-                    visualize_graph(
+                    self._render(visualize_graph,
                         prob_graph,
                         edges=edges_with_probabilities,
                         title="FAS Graph with Bootstrap Probabilities",
@@ -551,10 +681,11 @@ class CausalPipe:
                             ):
                                 filtered_edges.append((a, b, "TAIL", "TAIL"))
                         self.undirected_graph = make_graph(node_names, filtered_edges)
+                        self._enforce_required(self.undirected_graph, directed=False)
                         prob_graph, edges_with_probabilities = add_edge_probabilities_to_graph(
                             self.undirected_graph, oriented_probs
                         )
-                        visualize_graph(
+                        self._render(visualize_graph,
                             prob_graph,
                             edges=edges_with_probabilities,
                             title=f"FAS Graph with Bootstrap Probabilities (threshold={threshold})",
@@ -593,15 +724,16 @@ class CausalPipe:
         method_name = "orient_edges"
         try:
             if df is not None:
-                self.preprocess_data(df)
-                self.identify_skeleton()
+                if self.identify_skeleton(df) is None:
+                    return None
             else:
                 if self.undirected_graph is None:
                     if self.preprocessed_data is None:
                         raise ValueError(
                             "Data must be preprocessed before orienting edges."
                         )
-                    self.identify_skeleton()
+                    if self.identify_skeleton() is None:
+                        return None
 
             print(f"Orienting edges using {self.orientation_method.name} method...")
             df = self.preprocessed_data
@@ -613,18 +745,28 @@ class CausalPipe:
                         clone_background_knowledge(background_knowledge),
                         nodes=self.undirected_graph.nodes,
                     )
+                if list(df.columns) != self.undirected_graph.get_node_names():
+                    raise ValueError("FCI graph order does not match discovery columns")
+                # Stability-only removals have no measured separating set.
+                # FCI treats None as unknown and an empty set as independence.
+                sepsets = dict(self.sepsets)
+                for i, node in enumerate(self.undirected_graph.nodes):
+                    for j, other in enumerate(self.undirected_graph.nodes):
+                        if i != j and not self.undirected_graph.is_adjacent_to(node, other):
+                            sepsets.setdefault((i, j), sepsets.get((j, i)))
                 graph_fci, edges_fci = fci_orient_edges_from_graph_node_sepsets(
                     data=df.values,
                     graph=copy_graph(self.undirected_graph),
                     nodes=self.undirected_graph.nodes,
-                    sepsets=self.sepsets,
+                    sepsets=sepsets,
                     background_knowledge=background_knowledge,
                     independence_test_method=self.orientation_method.conditional_independence_method,
                     alpha=self.orientation_method.alpha,
                     max_path_length=self.orientation_method.max_path_length,
                     verbose=self.verbose,
                 )
-                visualize_graph(
+                self._enforce_required(graph_fci, directed=True)
+                self._render(visualize_graph,
                     graph_fci,
                     title="Causal Learn FCI Result",
                     show=show_plot,
@@ -634,12 +776,14 @@ class CausalPipe:
             elif isinstance(self.orientation_method, HillClimbingOrientationMethod):
                 bcsl = BCSL(
                     data=df,
+                    max_k=self.orientation_method.max_k,
+                    multiple_comparison_correction=self.orientation_method.multiple_comparison_correction,
                     verbose=self.verbose,
                 )
                 self.directed_graph = bcsl.orient_edges_hill_climbing(
                     undirected_graph=copy_graph(self.undirected_graph)
                 )
-                visualize_graph(
+                self._render(visualize_graph,
                     self.directed_graph,
                     title="Hill Climbing Oriented Graph",
                     show=show_plot,
@@ -652,12 +796,62 @@ class CausalPipe:
                     f"Unsupported orientation method: {self.orientation_method.name}"
                 )
 
+            self._record_stage("oriented")
             print("Edge orientation completed.")
             return self.directed_graph
 
         except Exception as e:
             self._log_error(method_name, e)
             return None
+
+    def _collect_required(self, nodes, knowledge):
+        """FAS can prune required edges. Preserve these as assumptions, not discoveries."""
+        rules = [k for k in (knowledge, getattr(self.orientation_method, "background_knowledge", None))
+                 if k is not None]
+        self._required_edges = set(self.temporal_background_knowledge_constraints.get("required", []))
+        for a in nodes:
+            for b in nodes:
+                if a != b and any(k.is_required(a, b) for k in rules):
+                    self._required_edges.add((a.get_name(), b.get_name()))
+                    if any(k.is_forbidden(a, b) or k.is_required(b, a) for k in rules):
+                        raise ValueError(f"Conflicting background knowledge for {a} -> {b}")
+
+    def _enforce_required(self, graph, *, directed):
+        nodes = {n.get_name(): n for n in graph.nodes}
+        for a, b in sorted(self._required_edges):
+            if a not in nodes or b not in nodes:
+                raise ValueError(f"Required edge references a removed variable: {a} -> {b}")
+            source, target = nodes[a], nodes[b]
+            edge = graph.get_edge(source, target)
+            if edge is not None and (not directed or graph.is_directed_from_to(source, target)):
+                continue
+            if edge is not None:
+                graph.remove_edge(edge)
+            graph.add_edge(Edge(source, target, Endpoint.TAIL,
+                                Endpoint.ARROW if directed else Endpoint.TAIL))
+            self._imposed_edges.add((a, b))
+            i, j = graph.node_map[source], graph.node_map[target]
+            self.sepsets.pop((i, j), None)
+            self.sepsets.pop((j, i), None)
+            if not graph.is_adjacent_to(source, target) or (
+                directed and not graph.is_directed_from_to(source, target)
+            ):
+                raise ValueError(f"Unsatisfied required edge: {a} -> {b}")
+
+        if self.temporal_metadata:
+            forbidden = set(self.temporal_background_knowledge_constraints["forbidden"])
+            for a, b in forbidden:
+                if a not in nodes or b not in nodes:
+                    continue
+                if ((b, a) in forbidden and graph.is_adjacent_to(nodes[a], nodes[b])):
+                    graph.remove_edge(graph.get_edge(nodes[a], nodes[b]))
+                elif directed and graph.is_directed_from_to(nodes[a], nodes[b]):
+                    raise ValueError(f"Forbidden temporal edge: {a} -> {b}")
+            bk = self.temporal_metadata["background_knowledge"]
+            bk.update(requested=sorted(self._required_edges), imposed=sorted(self._imposed_edges))
+            if directed:
+                bk.update(satisfied=sorted(self._required_edges), unmet=[])
+            dump_json_to(self.temporal_metadata, os.path.join(self.output_path, "temporal_metadata.json"))
 
     def _temporal_background_knowledge(
         self,
@@ -682,6 +876,8 @@ class CausalPipe:
                 self.temporal_metadata,
                 os.path.join(self.output_path, "temporal_metadata.json"),
             )
+        if conflicts:
+            raise ValueError(f"Conflicting temporal constraints: {conflicts}")
         return knowledge
 
     def estimate_causal_effects(
@@ -704,22 +900,12 @@ class CausalPipe:
                 self.causal_effects = None
                 return None
 
-            if self.directed_graph is None:
-                raise ValueError(
-                    "Edges must be oriented before estimating causal effects."
-                )
+            if df is not None and self.orient_edges(df) is None:
+                return None
+            if self.directed_graph is None or self.preprocessed_data is None:
+                raise ValueError("Edges must be oriented before estimating causal effects.")
 
             print("Estimating causal effects...")
-            if df is not None:
-                self.preprocess_data(df)
-                self.identify_skeleton()
-                self.orient_edges()
-            else:
-                if self.preprocessed_data is None:
-                    raise ValueError(
-                        "Data must be preprocessed before estimating causal effects."
-                    )
-
             df = self.preprocessed_data
 
             for method in self.causal_effect_methods:
@@ -737,7 +923,7 @@ class CausalPipe:
                         self.output_path, "causal_effect", method.name
                     )
                     os.makedirs(out_dir, exist_ok=True)
-                    plot_correlation_graph(
+                    self._render(plot_correlation_graph,
                         self.causal_effects[method.name],
                         labels=df.columns,
                         threshold=0.001,
@@ -756,7 +942,9 @@ class CausalPipe:
                         show=show_plot,
                     )
                     dump_json_to(
-                        data=self.causal_effects[method.name],
+                        data={"schema_version": 1, "method": method.name.value,
+                              "variables": list(df.columns), "shape": list(self.causal_effects[method.name].shape),
+                              "values": self.causal_effects[method.name]},
                         path=os.path.join(out_dir, f"{method.name}_results.json"),
                     )
                 elif isinstance(method, SEMCausalEffectMethod):
@@ -768,6 +956,8 @@ class CausalPipe:
                         directed_graph
                     )
 
+                    if hasattr(self, "manifest"):
+                        self.manifest["sem_model"] = model_str
                     ordered = self.get_ordered_variable_names()
                     default_estimator = "ML"
                     if ordered:
@@ -782,6 +972,8 @@ class CausalPipe:
                         ordered=ordered,
                         exogenous_vars_model_1=exogenous_vars,
                     )
+                    if not self.causal_effects[method.name].get("converged"):
+                        raise RuntimeError("SEM model failed to converge")
                     coef_graph, edges_with_coefficients = (
                         add_edge_coefficients_from_sem_fit(
                             directed_graph,
@@ -790,7 +982,7 @@ class CausalPipe:
                     )
                     out_sem_dir = os.path.join(self.output_path, "causal_effect", "sem")
                     os.makedirs(out_sem_dir, exist_ok=True)
-                    visualize_graph(
+                    self._render(visualize_graph,
                         coef_graph,
                         edges=edges_with_coefficients,
                         title="SEM Result",
@@ -799,7 +991,7 @@ class CausalPipe:
                             out_sem_dir, "sem_result_with_coefficients.png"
                         ),
                     )
-                    visualize_graph(
+                    self._render(visualize_graph,
                         directed_graph,
                         title="SEM Result",
                         show=show_plot,
@@ -834,6 +1026,10 @@ class CausalPipe:
                         estimator=est,
                         ordered=ordered,
                         finalize_with_resid_covariances=finalize_with_resid_covariances,
+                        augmentation_options=method.model_dump(include={
+                            "mi_cutoff", "sepc_cutoff", "max_add", "delta_stop",
+                            "whitelist_pairs", "forbid_pairs", "same_occasion_regex",
+                        }),
                         respect_pag=respect_pag,
                     )
                     self.causal_effects[method.name] = {
@@ -851,7 +1047,7 @@ class CausalPipe:
                         self.output_path, "causal_effect", "sem_climber"
                     )
                     os.makedirs(out_sem_dir, exist_ok=True)
-                    visualize_graph(
+                    self._render(visualize_graph,
                         best_graph,
                         title="Best Graph Climber Result",
                         show=show_plot,
@@ -863,7 +1059,7 @@ class CausalPipe:
                             model_output=self.causal_effects[method.name]["summary"],
                         )
                     )
-                    visualize_graph(
+                    self._render(visualize_graph,
                         coef_graph,
                         edges=edges_with_coefficients,
                         title="Best Graph Climber Result With Coefficients",
@@ -876,6 +1072,7 @@ class CausalPipe:
                         sem_results = {"fit_summary": "Failure"}
                     # Keys to export
                     keys_to_extract = [
+                        "resid_cov_aug", "converged",
                         "estimator",
                         "model_1_string",
                         "fit_summary",
@@ -927,7 +1124,12 @@ class CausalPipe:
                             estimator=method.estimator,
                             max_iter=method.hc_max_iter,
                             respect_pag=method.respect_pag,
-                            out_dir=out_dir
+                            out_dir=out_dir,
+                            simulator_config=SimulatorConfig(
+                                noise_kind=method.noise_kind, alpha=method.alpha, tol=method.tol,
+                                max_iter=method.max_iter, restarts=method.restarts,
+                                standardized_init=method.standardized_init, seed=self.seed, out_dir=out_dir,
+                            ),
                         )
                         self.causal_effects[method.name] = {
                             "final_graph": best_graph,
@@ -971,6 +1173,8 @@ class CausalPipe:
                             restarts=method.restarts,
                             standardized_init=method.standardized_init,
                         )
+                        if solver_stats["nonconvergence_rate"]:
+                            raise RuntimeError("Nonconverged PySR simulations. Check solver diagnostics.")
                         self.causal_effects[method.name][
                             "fit_measures"
                         ] = simulator.compute_fit_measures(
@@ -990,7 +1194,7 @@ class CausalPipe:
                     if method.hc_orient_undirected_edges:
                         graph_name = "pysr_result_hc_best_graph_with_equations.png"
 
-                    visualize_graph(
+                    self._render(visualize_graph,
                         coef_graph,
                         edges=edges,
                         structural_equations=structural_equations,
@@ -1008,6 +1212,7 @@ class CausalPipe:
                         f"Unsupported causal effect estimation method: {method.name}"
                     )
 
+            self._record_stage("effects")
             print("Causal effect estimation completed.")
             return self.causal_effects
 
@@ -1044,17 +1249,29 @@ class CausalPipe:
         Run SEM-backed mediation analysis for user-defined mediation paths.
 
         Existing preprocessed data, directed graph, temporal metadata, and
-        causal-effect estimates are reused. If raw data is supplied before the
-        pipeline has been prepared, preprocessing, skeleton identification, and
+        causal-effect estimates are reused only when data is omitted. Supplying
+        raw data always starts a new run. Preprocessing, skeleton identification and
         orientation are run first.
         """
         method_name = "run_mediation_analysis"
         try:
-            return run_mediation_analysis_for_pipe(
+            result = run_mediation_analysis_for_pipe(
                 self,
                 data=data,
                 mediation_config=mediation_config,
             )
+            if hasattr(self, "manifest"):
+                self.manifest["mediation_config"] = result["config"]
+                self.manifest.setdefault("mediation_runs", []).append({
+                    "output": os.path.relpath(result["output_path"], self.output_path),
+                    "config": result["config"],
+                    "models": {name: item["models"] for name, item in result["analyses"].items()},
+                })
+                self.manifest["warnings"].extend(
+                    msg for item in result["analyses"].values() for msg in item["warnings"]
+                )
+            self._record_stage("mediation")
+            return result
         except Exception as e:
             self._log_error(method_name, e)
             return None
@@ -1087,10 +1304,14 @@ class CausalPipe:
                     "Causal effect estimation failed. Aborting pipeline."
                 )
 
+            self._record_stage("completed")
             print("Causal discovery pipeline completed successfully.")
 
         except Exception as e:
-            self._log_error(method_name, e)
+            if not self.errors:
+                self._log_error(method_name, e)
+            elif self.config.strict:
+                raise
             print(
                 "Causal discovery pipeline terminated due to errors. Use 'show_errors()' to view them."
             )

@@ -38,12 +38,10 @@ def make_graph(
 ) -> GeneralGraph:
     """Construct a ``GeneralGraph`` from edge representations."""
 
-    names = set(node_names)
-    for n1, n2, _, _ in edges_repr:
-        names.add(n1)
-        names.add(n2)
-
-    name_to_node = {name: GraphNode(name) for name in names}
+    if len(set(node_names)) != len(node_names):
+        raise ValueError("Graph column names must be unique")
+    # FCI indexes separating sets by position, including isolated nodes.
+    name_to_node = {name: GraphNode(name) for name in node_names}
     g = GeneralGraph(list(name_to_node.values()))
     for n1, n2, e1, e2 in edges_repr:
         g.add_edge(Edge(name_to_node[n1], name_to_node[n2], Endpoint[e1], Endpoint[e2]))

@@ -1,3 +1,5 @@
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+[tool.pytest.ini_options]
+markers = ["lavaan: integration tests using the locally installed R backend"]

@@ -74,26 +74,44 @@ def print_causal_effect_summary(
     expected_edges: Iterable[str],
     top_n: int = 8,
     only_temporal: bool = True,
+    true_graph=None,
 ) -> None:
     """Print readable summaries from CausalPipe's effect matrices."""
 
-    print("\nCausal effect estimation summary")
+    if pipe.errors:
+        raise RuntimeError(pipe.errors)
+    print("\nGraph-conditioned associations")
     print("--------------------------------")
     print(
-        "These are graph-conditioned effect/association estimates on the "
-        "lag-expanded variables. Pearson and Spearman are signed; MI is "
+        "Arrows show time order, not intervention effects. "
+        "Pearson and Spearman are signed; MI is "
         "non-negative."
     )
 
     if not pipe.causal_effects:
-        print("No causal effect estimates were produced.")
-        return
+        raise RuntimeError("No association estimates were produced.")
 
     columns = list(pipe.preprocessed_data.columns)
     expected_edge_list = list(expected_edges)
+    graph = pipe.directed_graph
+    if true_graph is not None:
+        def pairs(g):
+            return {tuple(sorted((e.node1.get_name(), e.node2.get_name())))
+                    for e in g.get_graph_edges()}
+
+        expected, learned = pairs(true_graph), pairs(graph)
+        print(f"Generating adjacencies present: {len(learned & expected)}/{len(expected)}")
+        print("Missing:", sorted(expected - learned), "Additional:", sorted(learned - expected))
+        print("These are observed-variable relationships, not a complete latent-variable PAG.")
+    adjacent = sum(graph.is_adjacent_to(graph.get_node(a), graph.get_node(b))
+                   for a, b in (edge.split(" -> ") for edge in expected_edge_list))
+    print(f"Teaching adjacencies present: {adjacent}/{len(expected_edge_list)} "
+          "(including any required edges).")
     for method_name, matrix in pipe.causal_effects.items():
         method_label = getattr(method_name, "value", str(method_name))
         matrix = np.asarray(matrix)
+        if not np.isfinite(matrix).all():
+            raise ValueError(f"Nonfinite {method_label} results")
         print(f"\nMethod: {method_label}")
         for label, value in _ranked_nonzero_pairs(
             matrix,
@@ -109,13 +127,17 @@ def print_causal_effect_summary(
             if value is None:
                 print(f"    {edge}: unavailable")
             elif np.isclose(value, 0.0):
-                print(f"    {edge}: 0.000 (not adjacent in the learned graph)")
+                a, b = edge.split(" -> ")
+                g = pipe.directed_graph
+                status = "zero estimate" if g.is_adjacent_to(g.get_node(a), g.get_node(b)) else "not adjacent"
+                print(f"    {edge}: 0.000 ({status})")
             else:
                 print(f"    {edge}: {value:.3f}")
 
         method_dir = os.path.join(pipe.output_path, "causal_effect", method_label)
         print(f"  Full matrix: {os.path.join(method_dir, method_label + '_results.json')}")
-        print(f"  Plot: {os.path.join(method_dir, method_label + '_result.png')}")
+        if pipe.config.save_plots:
+            print(f"  Plot: {os.path.join(method_dir, method_label + '_result.png')}")
 
 
 def save_true_graph(graph, title: str, output_path: str, filename: str) -> str:

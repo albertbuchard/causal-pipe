@@ -1,24 +1,20 @@
 import uuid
+import warnings
 from enum import Enum
-from typing import List, Optional, Dict, Any, Tuple, Literal
+from typing import List, Optional, Dict, Any, Tuple, Literal, Annotated
 
 from pydantic import (
     BaseModel,
     Field,
-    UUID4,
-    validator,
-    ValidationError,
-    field_validator,
+    BeforeValidator, ConfigDict, PlainSerializer, SerializeAsAny,
+    field_validator, model_validator,
 )
 
-from causal_pipe.background_knowledge import BackgroundKnowledge
+from causal_pipe.background_knowledge import BackgroundKnowledge, decode_knowledge, encode_knowledge
+from causal_pipe.pysr.pysr_hill_climber import PySREstimatorEnum
 
-try:
-    from causal_pipe.pysr.pysr_hill_climber import PySREstimatorEnum
-except Exception:
-    class PySREstimatorEnum(str, Enum):
-        PSEUDOLIKELIHOOD = "pseudolikelihood"
-        MMDSQUARED = "mmdsquared"
+Knowledge = Annotated[BackgroundKnowledge, BeforeValidator(decode_knowledge),
+                      PlainSerializer(encode_knowledge, return_type=dict)]
 
 
 # Define Enums for various configurable options
@@ -134,8 +130,7 @@ class DataPreprocessingParams(BaseModel):
             raise ValueError("filter_threshold must be between 0.0 and 1.0")
         return v
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class TemporalConfig(BaseModel):
@@ -166,6 +161,7 @@ class TemporalConfig(BaseModel):
             ``x__between``.
         bootstrap_unit: Optional temporal bootstrap mode. Defaults to
             ``cluster`` for panel data and ``block`` for single time series.
+        block_length: Width of contiguous blocks. Defaults to max(lags) + 1.
     """
 
     time_col: str
@@ -178,6 +174,7 @@ class TemporalConfig(BaseModel):
     within_person_center: bool = False
     include_between_person_means: bool = False
     bootstrap_unit: Optional[Literal["row", "block", "cluster"]] = None
+    block_length: Optional[int] = Field(default=None, ge=2)
 
     @field_validator("lags")
     @classmethod
@@ -188,8 +185,7 @@ class TemporalConfig(BaseModel):
             raise ValueError("lags must contain only positive integers")
         return sorted(set(v))
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class MediationTemporalLags(BaseModel):
@@ -203,6 +199,7 @@ class MediationTemporalLags(BaseModel):
     treatment: int
     mediators: List[int]
     outcome: int = 0
+    covariates: Optional[List[int]] = None
 
     @field_validator("treatment", "outcome")
     @classmethod
@@ -220,8 +217,7 @@ class MediationTemporalLags(BaseModel):
             raise ValueError("mediator lags must be non-negative")
         return v
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class MediationSpec(BaseModel):
@@ -241,7 +237,7 @@ class MediationSpec(BaseModel):
     temporal_lags: Optional[MediationTemporalLags] = None
     variables_are_lagged: bool = False
     require_discovered_path: bool = False
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
 
     @field_validator("mediators")
     @classmethod
@@ -252,8 +248,7 @@ class MediationSpec(BaseModel):
             raise ValueError("mediators must be unique")
         return v
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class MediationAnalysisConfig(BaseModel):
@@ -268,12 +263,17 @@ class MediationAnalysisConfig(BaseModel):
     compare_models: bool = True
     apply_background_knowledge: bool = True
     include_effect_method_evidence: bool = True
+    bootstrap_seed: int = 42
+    comparison_tolerance: float = Field(default=2.0, ge=0)
 
     @field_validator("specs")
     @classmethod
     def check_specs(cls, v):
         if not v:
             raise ValueError("specs must contain at least one MediationSpec")
+        names = [s.name.casefold() for s in v if s.name]
+        if len(names) != len(set(names)):
+            raise ValueError("Mediation spec names must be unique")
         return v
 
     @field_validator("bootstrap_samples")
@@ -290,8 +290,7 @@ class MediationAnalysisConfig(BaseModel):
             raise ValueError("alpha must be between 0.0 and 1.0")
         return v
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class SkeletonMethod(BaseModel):
@@ -308,7 +307,19 @@ class SkeletonMethod(BaseModel):
     bootstrap_resamples: int = 0
     bootstrap_random_state: Optional[int] = None
     bootstrap_edge_threshold: Optional[float] = None
-    n_jobs: Optional[int] = None
+    n_jobs: Optional[int] = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_bootstrap(cls, values):
+        if isinstance(values, dict) and "num_bootstrap_samples" in values:
+            warnings.warn("Use bootstrap_resamples instead of num_bootstrap_samples",
+                          DeprecationWarning, stacklevel=2)
+            values = dict(values)
+            if "bootstrap_resamples" in values:
+                raise ValueError("Supply only bootstrap_resamples")
+            values["bootstrap_resamples"] = values.pop("num_bootstrap_samples")
+        return values
 
     @field_validator("alpha")
     @classmethod
@@ -331,8 +342,7 @@ class SkeletonMethod(BaseModel):
             raise ValueError("bootstrap_edge_threshold must be between 0.0 and 1.0")
         return v
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class BCSLSkeletonMethod(SkeletonMethod):
@@ -341,10 +351,22 @@ class BCSLSkeletonMethod(SkeletonMethod):
     """
 
     name: SkeletonMethodNameEnum = SkeletonMethodNameEnum.BCSL
+    # BCSL requires positive resamples and does not implement KCI.
+    bootstrap_resamples: int = Field(default=100, ge=1)
+    conditional_independence_method: ConditionalIndependenceMethodEnum = (
+        ConditionalIndependenceMethodEnum.FISHERZ
+    )
     multiple_comparison_correction: Optional[MultipleComparisonCorrectionEnum] = None
     bootstrap_all_edges: bool = True
     use_aee_alpha: float = 0.05
     max_k: int = 3
+
+    @field_validator("conditional_independence_method")
+    @classmethod
+    def check_bcsl_test(cls, v):
+        if v.value not in {"fisherz", "gsq", "mi", "g2"}:
+            raise ValueError("Unsupported BCSL independence test")
+        return v
 
     @field_validator("use_aee_alpha", "alpha", mode="before")
     @classmethod
@@ -368,7 +390,7 @@ class FASSkeletonMethod(SkeletonMethod):
 
     name: SkeletonMethodNameEnum = SkeletonMethodNameEnum.FAS
     depth: int = 3
-    knowledge: Optional[BackgroundKnowledge] = None
+    knowledge: Optional[Knowledge] = None
 
     @field_validator("depth")
     @classmethod
@@ -377,10 +399,7 @@ class FASSkeletonMethod(SkeletonMethod):
             raise ValueError("depth must be non-negative")
         return v
 
-    class Config:
-        arbitrary_types_allowed = (
-            True  # Allows non-Pydantic types like BackgroundKnowledge
-        )
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
 class OrientationMethod(BaseModel):
@@ -393,8 +412,7 @@ class OrientationMethod(BaseModel):
         ConditionalIndependenceMethodEnum.FISHERZ
     )
 
-    class Config:
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
 
 class FCIOrientationMethod(OrientationMethod):
@@ -403,7 +421,7 @@ class FCIOrientationMethod(OrientationMethod):
     """
 
     name: OrientationMethodNameEnum = OrientationMethodNameEnum.FCI
-    background_knowledge: Optional[BackgroundKnowledge] = None
+    background_knowledge: Optional[Knowledge] = None
     alpha: float = 0.05
     max_path_length: int = 3
 
@@ -421,10 +439,7 @@ class FCIOrientationMethod(OrientationMethod):
             raise ValueError("max_path_length must be non-negative")
         return v
 
-    class Config:
-        arbitrary_types_allowed = (
-            True  # Allows non-Pydantic types like BackgroundKnowledge
-        )
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
 class HillClimbingOrientationMethod(OrientationMethod):
@@ -458,6 +473,7 @@ class CausalEffectMethod(BaseModel):
         params (Optional[Dict[str, Any]]): Additional parameters for the method.
     """
 
+    model_config = ConfigDict(extra="forbid")
     name: CausalEffectMethodNameEnum = CausalEffectMethodNameEnum.PEARSON
     directed: bool = True
     respect_pag: bool = True
@@ -531,14 +547,14 @@ class PYSRCausalEffectMethod(CausalEffectMethod):
     restarts: int = 2
     standardized_init: bool = False
     hc_orient_undirected_edges: bool = False
+    hc_max_iter: int = Field(default=100, ge=1)
+    estimator: PySREstimatorEnum = PySREstimatorEnum.MMDSQUARED
     pysr_params: Dict[str, Any] = Field(default_factory=dict)
 
 class PYSRCausalEffectMethodHillClimbing(PYSRCausalEffectMethod):
     """Symbolic regression using PySR with Hill Climbing orientation."""
 
     hc_orient_undirected_edges: bool = True
-    hc_max_iter: int = 100
-    estimator: PySREstimatorEnum = PySREstimatorEnum.MMDSQUARED
     respect_pag: bool = True
 
 
@@ -564,19 +580,57 @@ class CausalPipeConfig(BaseModel):
     preprocessing_params: DataPreprocessingParams = Field(
         default_factory=DataPreprocessingParams
     )
-    skeleton_method: SkeletonMethod = Field(default_factory=FASSkeletonMethod)
-    orientation_method: OrientationMethod = Field(default_factory=FCIOrientationMethod)
-    causal_effect_methods: Optional[List[CausalEffectMethod]] = Field(
+    skeleton_method: SerializeAsAny[SkeletonMethod] = Field(default_factory=FASSkeletonMethod)
+    orientation_method: SerializeAsAny[OrientationMethod] = Field(default_factory=FCIOrientationMethod)
+    causal_effect_methods: Optional[List[SerializeAsAny[CausalEffectMethod]]] = Field(
         default_factory=lambda: [CausalEffectMethod()]
     )
+    @field_validator("skeleton_method", "orientation_method", mode="before")
+    @classmethod
+    def parse_discovery_method(cls, value, info):
+        if not isinstance(value, dict):
+            return value
+        choices = (FASSkeletonMethod, BCSLSkeletonMethod) if info.field_name == "skeleton_method" else (
+            FCIOrientationMethod, HillClimbingOrientationMethod
+        )
+        by_name = {m.model_fields["name"].default: m for m in choices}
+        method = by_name.get(value.get("name", choices[0].model_fields["name"].default))
+        if method is None:
+            raise ValueError(f"Unsupported {info.field_name}: {value.get('name')}")
+        return method.model_validate(value)
+
+    @field_validator("causal_effect_methods", mode="before")
+    @classmethod
+    def parse_effect_methods(cls, values):
+        if values is None:
+            return None
+        by_name = {m.model_fields["name"].default: m for m in (
+            PearsonCausalEffectMethod, SpearmanCausalEffectMethod, MICausalEffectMethod,
+            KCICausalEffectMethod, SEMCausalEffectMethod, SEMClimbingCausalEffectMethod,
+            PYSRCausalEffectMethod,
+        )}
+        result = []
+        for value in values:
+            if not isinstance(value, dict):
+                result.append(value)
+                continue
+            method = by_name.get(value.get("name", "pearson"), CausalEffectMethod)
+            if value.get("params") and set(value) <= set(CausalEffectMethod.model_fields):
+                method = CausalEffectMethod
+            if method is PYSRCausalEffectMethod and value.get("hc_orient_undirected_edges"):
+                method = PYSRCausalEffectMethodHillClimbing
+            result.append(method.model_validate(value))
+        return result
+
+    schema_version: Literal[1] = 1
     temporal_config: Optional[TemporalConfig] = None
     mediation_config: Optional[MediationAnalysisConfig] = None
     study_name: str = Field(default_factory=lambda: f"study_{uuid.uuid4()}")
     output_path: str = "./output/causal_toolkit_results"
-    show_plots: bool = True
+    show_plots: bool = False
+    save_plots: bool = True
+    strict: bool = False
     verbose: bool = False
     seed: int = 42
 
-    class Config:
-        arbitrary_types_allowed = True
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True, extra="forbid")

@@ -35,6 +35,51 @@ def format_ordered_for_sem(data: pd.DataFrame, ordered: List[str]) -> pd.DataFra
     return data
 
 
+def refit_mediation_draws(data, models, indices, estimator, standardize):
+    """Refit matched bootstrap draws with lavaan, without summaries or nested SEs."""
+    from rpy2 import robjects as ro
+    from rpy2.robjects import pandas2ri
+    from rpy2.robjects.conversion import localconverter
+
+    with localconverter(ro.default_converter + pandas2ri.converter):
+        frame = ro.conversion.py2rpy(data)
+    refit = ro.r("""
+        function(frame, models, indices, estimator, standardize) {
+            lapply(indices, function(idx) tryCatch({
+                sample <- frame[idx, , drop=FALSE]
+                if (standardize) {
+                    sample <- as.data.frame(scale(sample) * sqrt(nrow(sample)/(nrow(sample)-1)))
+                }
+                unlist(lapply(seq_along(models), function(i) {
+                    fit <- suppressWarnings(lavaan::sem(
+                        models[[i]], data=sample, std.lv=TRUE, estimator=estimator,
+                        representation="RAM", auto.cov.y=FALSE, fixed.x=FALSE,
+                        conditional.x=FALSE, auto.cov.lv.x=FALSE, se="none", test="none"
+                    ))
+                    if (!lavaan::lavInspect(fit, "converged") ||
+                        !lavaan::lavInspect(fit, "post.check")) stop("invalid fit")
+                    pe <- lavaan::parameterEstimates(fit, ci=FALSE, se=FALSE)
+                    keep <- pe$op %in% c("~", ":=")
+                    if (!all(is.finite(pe$est[keep]))) stop("invalid estimates")
+                    keys <- ifelse(pe$op == ":=", pe$lhs, paste0(pe$lhs, "~", pe$rhs))
+                    setNames(pe$est[keep], paste0(i, ":", keys[keep]))
+                }))
+            }, error=function(e) structure(NA_real_, reason=conditionMessage(e))))
+        }
+    """)
+    # Limit memory for long series and many requested draws.
+    from itertools import islice
+    stream = iter(indices)
+    while batch := list(islice(stream, 50)):
+        draws = ro.ListVector({str(i): ro.IntVector(idx + 1) for i, idx in enumerate(batch)})
+        results = refit(frame, ro.StrVector(models), draws, estimator, standardize)
+        for values in results:
+            if len(values) == 1 and not np.isfinite(values[0]):
+                yield None
+            else:
+                yield dict(zip(values.names, map(float, values)))
+
+
 def fit_sem_lavaan(
     data: pd.DataFrame,
     model_1_string: str,
@@ -47,6 +92,7 @@ def fit_sem_lavaan(
     exogenous_residual_covariances: bool = False,
     se: Optional[str] = None,
     bootstrap: Optional[int] = None,
+    level: float = 0.95,
 ) -> Dict[str, Any]:
     """
     Fits a Structural Equation Model (SEM) using the specified model string and returns comprehensive results.
@@ -90,46 +136,12 @@ def fit_sem_lavaan(
     import rpy2.robjects as ro
     from rpy2.robjects import pandas2ri
     from rpy2.robjects.conversion import localconverter
-    import rpy2.robjects.packages as rpackages
     import sys
 
-    # Activate automatic pandas conversion
-    pandas2ri.activate()
-
-    # Import necessary R packages
-    utils = rpackages.importr("utils")
-    base = rpackages.importr("base")
-
-    # Ensure the lavaan package is installed
-    if not rpackages.isinstalled("lavaan"):
-        utils.install_packages("lavaan")
-    lavaan = rpackages.importr("lavaan")
-
-    # Ensure that other necessary packages are installed
-    required_packages = [
-        "dplyr",
-        "tidyr",
-        "lavaanPlot",
-        "knitr",
-        "mvnormalTest",
-    ]
-    if estimator == "ML":
-        required_packages.append("nonnest2")  # Only needed if estimator is ML
-    for pkg in required_packages:
-        if not rpackages.isinstalled(pkg):
-            utils.install_packages(pkg)
-
-    # Import additional packages
-    dplyr = rpackages.importr("dplyr")
-    tidyr = rpackages.importr("tidyr")
-    lavaanPlot = rpackages.importr("lavaanPlot")
-    knitr = rpackages.importr("knitr")
-    mvnormalTest = rpackages.importr("mvnormalTest")
-    if estimator == "ML":
-        nonnest2 = rpackages.importr("nonnest2")
-
-    # Load the lavaan package in R
-    ro.r("library(lavaan)")
+    if not 0 < level < 1:
+        raise ValueError("level must be between zero and one")
+    ro.globalenv["ci_level"] = float(level)
+    ro.r("suppressPackageStartupMessages({library(lavaan); library(dplyr)})")
 
     # Make sure no exogenous variables are included in the ordered list
     ordered_without_exogenous_model_1 = ordered
@@ -203,7 +215,7 @@ def fit_sem_lavaan(
                                        estimator = estimator, representation = "RAM",
                                        auto.cov.y = FALSE,
                                        fixed.x = use_conditional_x,
-                                       conditional.x = use_conditional_x,
+                                       conditional.x = FALSE,
                                        auto.cov.lv.x = FALSE), sem_extra_args)
                     fit.mod <- do.call(sem, fit_args)
                 """
@@ -213,6 +225,18 @@ def fit_sem_lavaan(
         print(e, file=sys.stderr)
         return {}
 
+    converged = bool(ro.r("lavInspect(fit.mod, 'converged')")[0])
+    admissible = converged and bool(ro.r("lavInspect(fit.mod, 'post.check')")[0])
+    usable_bootstrap = None
+    if bootstrap and se == "bootstrap" and converged:
+        usable_bootstrap = int(ro.r("""
+            local({
+                draws <- lavInspect(fit.mod, "boot")
+                invalid <- union(attr(draws, "error.idx"), attr(draws, "nonadmissible"))
+                sum(complete.cases(draws) & !(seq_len(nrow(draws)) %in% invalid))
+            })
+        """)[0])
+
     # Extract the fit summary
     try:
         ro.r(
@@ -220,7 +244,7 @@ def fit_sem_lavaan(
             summary_fit <- summary(fit.mod, fit.measures = TRUE, standardized = TRUE, rsquare = TRUE)
             """
         )
-        summary_fit = "\n".join(ro.r("capture.output(summary_fit)").tolist())
+        summary_fit = "\n".join(list(ro.r("capture.output(summary_fit)")))
     except Exception as e:
         print(
             "Error in extracting fit summary from the SEM model:",
@@ -233,7 +257,7 @@ def fit_sem_lavaan(
     try:
         ro.r(
             """
-            parameter_estimates <- parameterEstimates(fit.mod, standardized = FALSE)
+            parameter_estimates <- parameterEstimates(fit.mod, standardized = FALSE, level = ci_level)
             """
         )
         unstandardized_parameter_estimates = ro.r("parameter_estimates")
@@ -254,7 +278,7 @@ def fit_sem_lavaan(
     try:
         ro.r(
             """
-            standardized_parameter_estimates <- parameterEstimates(fit.mod, standardized = TRUE)
+            standardized_parameter_estimates <- parameterEstimates(fit.mod, standardized = TRUE, level = ci_level)
             """
         )
         standardized_parameter_estimates = ro.r("standardized_parameter_estimates")
@@ -291,6 +315,7 @@ def fit_sem_lavaan(
             "bic",
             "aic",
             "df",
+            "cfi", "rmsea", "chisq", "pvalue",
             "chisq.scaled",
             "df.scaled",
             "pvalue.scaled",
@@ -322,11 +347,8 @@ def fit_sem_lavaan(
         try:
             ro.r(
                 """
-                library(dplyr)
-                library(tidyr)
-                library(knitr)
-                library(mvnormalTest)
-                measurement_model <- standardizedSolution(fit.mod, type = "std.all", se = TRUE, zstat = TRUE, pvalue = TRUE, ci = TRUE) %>%
+
+                measurement_model <- standardizedSolution(fit.mod, type = "std.all", se = TRUE, zstat = TRUE, pvalue = TRUE, ci = TRUE, level = ci_level) %>%
                     filter(op == "=~") %>%
                     select(LV = lhs, Item = rhs, Coefficient = est.std, ci.lower, ci.upper, SE = se, Z = z, `p-value` = pvalue)
                 """
@@ -362,7 +384,7 @@ def fit_sem_lavaan(
         try:
             ro.r(
                 """
-                structural_model <- standardizedSolution(fit.mod, type = "std.all", se = TRUE, zstat = TRUE, pvalue = TRUE, ci = TRUE) %>%
+                structural_model <- standardizedSolution(fit.mod, type = "std.all", se = TRUE, zstat = TRUE, pvalue = TRUE, ci = TRUE, level = ci_level) %>%
                     filter(op == "~") %>%
                     select(LV = lhs, Predictor = rhs, Coefficient = est.std, ci.lower, ci.upper, SE = se, Z = z, `p-value` = pvalue)
                 """
@@ -398,7 +420,7 @@ def fit_sem_lavaan(
         ro.r(
             """
             defined_parameters <- parameterEstimates(
-                fit.mod, standardized = TRUE, ci = TRUE
+                fit.mod, standardized = TRUE, ci = TRUE, level = ci_level
             ) %>%
                 filter(op == ":=")
             """
@@ -430,7 +452,7 @@ def fit_sem_lavaan(
             """
             residual_covariances <- standardizedSolution(fit.mod, type = "std.all", 
                                                          se = TRUE, zstat = TRUE, 
-                                                         pvalue = TRUE, ci = TRUE) %>%
+                                                         pvalue = TRUE, ci = TRUE, level = ci_level) %>%
                 filter(op == "~~" & lhs != rhs) %>%
                 select(Variable1 = lhs, Variable2 = rhs, Coefficient = est.std, 
                        ci.lower, ci.upper, SE = se, Z = z, `p-value` = pvalue)
@@ -519,7 +541,10 @@ def fit_sem_lavaan(
 
     # Extract per-sample log-likelihoods using llcont from nonnest2 (only if estimator is ML)
     log_likelihoods = None
-    if estimator == "ML" and se != "bootstrap" and not bootstrap:
+    has_nonnest = estimator == "ML" and bool(
+        ro.r["requireNamespace"]("nonnest2", quietly=True)[0]
+    )
+    if has_nonnest and se != "bootstrap" and not bootstrap:
         try:
             # Load nonnest2 package
             ro.r("library(nonnest2)")
@@ -591,7 +616,7 @@ def fit_sem_lavaan(
                                         estimator = estimator, representation = "RAM",
                                         auto.cov.y = FALSE,
                                         fixed.x = use_conditional_x,
-                                        conditional.x = use_conditional_x,
+                                        conditional.x = FALSE,
                                         auto.cov.lv.x = FALSE), sem_extra_args)
                     fit.mod2 <- do.call(sem, fit2_args)
                     """
@@ -601,6 +626,8 @@ def fit_sem_lavaan(
             print(e, file=sys.stderr)
             return {}
 
+        if estimator == "ML" and not has_nonnest:
+            raise ImportError("Install R package nonnest2 for ML Vuong comparisons")
         if estimator == "ML":
             # Use nonnest2 for model comparison
             try:
@@ -711,6 +738,10 @@ def fit_sem_lavaan(
     # Compile all outputs into a dictionary
     results = {
         "estimator": estimator,
+        "converged": converged,
+        "admissible": admissible,
+        "bootstrap_successful": usable_bootstrap,
+        "interval_level": level,
         "model_1_string": model_1_string,
         "fit_summary": summary_fit,
         "fit_measures": fit_measures,
@@ -733,7 +764,7 @@ def fit_sem_lavaan(
         "log_likelihood": log_likelihood,
         "log_likelihoods": log_likelihoods,
         "npar": fit_measures.get("npar"),
-        "n_samples": data.shape[0],
+        "n_samples": int(ro.r("sum(lavInspect(fit.mod, 'nobs'))")[0]),
         "comparison_results": comparison_results,
         "is_better_model": is_better_model,
         "model_2_string": model_2_string,
@@ -919,6 +950,7 @@ def search_best_graph_climber(
     max_iter: int = 1000,
     estimator: str = "MLM",
     finalize_with_resid_covariances: bool = False,
+    augmentation_options: Optional[Dict[str, Any]] = None,
     ordered: Optional[List[str]] = None,
     respect_pag: bool = True,
 ) -> Tuple[GeneralGraph, Dict[str, Any]]:
@@ -984,8 +1016,16 @@ def search_best_graph_climber(
     if finalize_with_resid_covariances:
         # Preserve the original score before any augmentation
         best_score["without_added_covariance_score"] = baseline_score
-        augmented = sem_score.exhaustive_results(best_graph, exogenous_residual_covariances=True)
+        from causal_pipe.sem.resid_covariance_augmentation import augment_residual_covariances_stepwise
 
-        best_score["resid_cov_aug"] = augmented
+        options = dict(augmentation_options or {})
+        for key in ("whitelist_pairs", "forbid_pairs"):
+            if options.get(key) is not None:
+                options[key] = pd.DataFrame(options[key], columns=["lhs", "rhs"])
+        if not best_score.get("converged") or not best_score.get("model_1_string"):
+            raise RuntimeError("Residual covariance search requires a converged baseline model")
+        best_score["resid_cov_aug"] = augment_residual_covariances_stepwise(
+            data, best_score["model_1_string"], estimator=estimator, **options
+        )
 
     return best_graph, best_score

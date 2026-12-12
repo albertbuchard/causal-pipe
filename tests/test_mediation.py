@@ -2,6 +2,8 @@ import os
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
+import numpy as np
 
 from causallearn.graph.Edge import Edge
 from causallearn.graph.Endpoint import Endpoint
@@ -10,6 +12,7 @@ from causallearn.graph.GraphNode import GraphNode
 
 from causal_pipe.mediation import (
     ResolvedMediationSpec,
+    run_mediation_analysis_for_pipe,
     _install_mediation_background_knowledge,
     _restore_mediation_background_knowledge,
     build_mediation_background_constraints,
@@ -296,3 +299,155 @@ def test_compare_models_flag_keeps_fit_rows_without_selecting_best():
     assert comparison["comparison_disabled"] is True
     assert comparison["selected_best_model"] is None
     assert len(comparison["models"]) == 3
+
+
+@pytest.mark.parametrize("count", range(1, 5))
+def test_serial_path_enumeration(count):
+    spec = _resolved("serial", [f"m{i}" for i in range(1, count+1)])
+    model = build_mediation_model_strings(spec)["partial_mediation"]
+    paths = [line for line in model.splitlines() if line.startswith("indirect")]
+    assert len(paths) == 2**count - 1
+    if count >= 3:
+        assert "a1*d1_2*b2" in model
+        assert "a1*d1_3*b3" in model
+        assert "a2*d2_3*b3" in model
+
+
+@pytest.mark.parametrize("case", ["reverse", "missing", "failed", "disagree", "no_interval"])
+def test_unsupported_evidence_never_strong(tmp_path, case):
+    original = _mock_sem("full")
+    def fit(data, model, **kwargs):
+        out = original(data, model, **kwargs)
+        if "c_prime" in model:
+            if case == "failed":
+                return {}
+            if case == "missing":
+                out["structural_model"] = []
+            if case == "no_interval":
+                out["structural_model"][-1].pop("ci.lower")
+            if case == "disagree":
+                out["fit_measures"]["bic"] = 50
+        return out
+
+    graph = _graph()
+    spec = _resolved()
+    if case == "reverse":
+        for edge in graph.get_graph_edges():
+            graph.remove_edge(edge)
+            graph.add_directed_edge(edge.node2, edge.node1)
+        spec.original.require_discovered_path = True
+    result = run_single_mediation(
+        pd.DataFrame({"x":[1,2,3],"m":[1,3,2],"y":[3,4,5]}), spec,
+        MediationAnalysisConfig(specs=[spec.original]), directed_graph=graph,
+        causal_effects=None, output_root=str(tmp_path), sem_fit_func=fit,
+    )
+    assert result["classification"]["label"] == "no_clear_mediation"
+    assert result["classification"]["confidence"] == "weak"
+    assert result["classification"]["reason"]
+
+
+def test_sparse_lags_covariates_and_backward_paths():
+    spec = MediationSpec(treatment="x", mediators=["m"], outcome="y", covariates=["z"])
+    kwargs = dict(columns=["x__lag3","m__lag1","y__t","z__lag3","x__t","y__lag3"],
+                  temporal_metadata={"enabled":True,"lags":[1,3]}, lagged_column_map={}, index=1)
+    resolved = resolve_mediation_spec(spec, **kwargs)
+    assert resolved.treatment == "x__lag3" and resolved.covariates == ["z__lag3"]
+    spec.temporal_lags = MediationTemporalLags(treatment=0, mediators=[1], outcome=3, covariates=[3])
+    with pytest.raises(ValueError, match="Future-to-past"):
+        resolve_mediation_spec(spec, **kwargs)
+    expanded = MediationSpec(treatment="x__t", mediators=["m__lag1"], outcome="y__lag3",
+                             variables_are_lagged=True)
+    with pytest.raises(ValueError, match="Future-to-past"):
+        resolve_mediation_spec(expanded, **kwargs)
+
+
+def test_exact_knowledge_conflicts_and_restoration(tmp_path):
+    from causal_pipe import CausalPipe
+    from causal_pipe.background_knowledge import BackgroundKnowledge
+    from causal_pipe.pipe_config import CausalPipeConfig, FASSkeletonMethod, VariableTypes
+    cols = ["x", "m", "y", "x2", "m2"]
+    pipe = CausalPipe(CausalPipeConfig(
+        variable_types=VariableTypes(continuous=cols), output_path=str(tmp_path),
+        skeleton_method=FASSkeletonMethod(conditional_independence_method="fisherz"),
+        strict=True, save_plots=False,
+    ))
+    df = pd.DataFrame(np.random.default_rng(12).normal(size=(150,5)),columns=cols)
+    cfg = MediationAnalysisConfig(specs=[_resolved().original])
+    result = run_mediation_analysis_for_pipe(pipe, df, cfg, _mock_sem("full"))
+    graph = pipe.directed_graph
+    assert graph.is_directed_from_to(graph.get_node("x"),graph.get_node("m"))
+    assert pipe.skeleton_method.knowledge is None
+    evidence = result["analyses"]["1_x_m_y"]["graph_evidence"]
+    assert evidence["background_knowledge_applied"]
+    assert not graph.is_adjacent_to(graph.get_node("x2"),graph.get_node("m2"))
+    prior = BackgroundKnowledge().add_forbidden_by_node(GraphNode("x"),GraphNode("m"))
+    pipe.skeleton_method.knowledge = prior
+    report = run_mediation_analysis_for_pipe(pipe, df[:100], cfg, _mock_sem("full"))
+    assert len(pipe.preprocessed_data) == 100
+    finding = report["analyses"]["1_x_m_y"]
+    assert finding["graph_evidence"]["background_knowledge_application"]["conflicts"]
+    assert finding["classification"]["label"] == "no_clear_mediation"
+    assert pipe.skeleton_method.knowledge is prior
+
+
+def test_safe_unique_output_names():
+    with pytest.raises(ValueError):
+        MediationSpec(treatment="x", mediators=["m"], outcome="y", name="../bad")
+    spec = MediationSpec(treatment="x", mediators=["m"], outcome="y", name="analysis")
+    with pytest.raises(ValueError, match="unique"):
+        MediationAnalysisConfig(specs=[spec, spec])
+
+
+def test_imposed_edge_is_not_independent_evidence(tmp_path):
+    spec = _resolved()
+    spec.original.require_discovered_path = True
+    result = run_single_mediation(
+        pd.DataFrame(dict(x=[1,2,3], m=[2,3,1], y=[3,2,1])), spec,
+        MediationAnalysisConfig(specs=[spec.original]), directed_graph=_graph(),
+        required_edges={("x", "m")}, causal_effects=None, output_root=str(tmp_path),
+        sem_fit_func=_mock_sem("full"),
+    )
+    assert result["graph_evidence"]["all_path_edges_oriented"]
+    assert result["graph_evidence"]["path_has_required_edges"]
+    assert result["classification"]["label"] == "no_clear_mediation"
+
+
+def test_failed_temporal_bootstrap_never_reports_row_ci(tmp_path, monkeypatch):
+    def failed(*args):
+        raise ValueError("invalid cluster draw")
+    monkeypatch.setattr("causal_pipe.mediation.refit_mediation_draws", failed)
+    spec = _resolved()
+    spec.temporal = True
+    result = run_single_mediation(
+        pd.DataFrame(dict(x=[1,2,3], m=[2,3,1], y=[3,2,1])), spec,
+        MediationAnalysisConfig(specs=[spec.original]), directed_graph=_graph(),
+        causal_effects=None, output_root=str(tmp_path), sem_fit_func=_mock_sem("full"),
+        resampling=dict(unit="cluster", labels=[1,2,3], block_length=None, standardize=False),
+    )
+    assert result["inference"]["method"] == "unavailable"
+    assert result["effects"]["total_indirect_effect"]["ci_lower"] is None
+    assert result["classification"]["label"] == "no_clear_mediation"
+
+
+def test_new_request_same_graph_keeps_previous_report(tmp_path):
+    spec = _resolved().original
+    cfg = MediationAnalysisConfig(specs=[spec])
+    pipe = SimpleNamespace(output_path=str(tmp_path), preprocessed_data=pd.DataFrame(
+        dict(x=[1,2,3], m=[2,3,1], y=[3,2,1])), has_errors=lambda: False,
+        directed_graph=_graph(), causal_effects=None, temporal_metadata=None,
+        lagged_column_map=None)
+    first = run_mediation_analysis_for_pipe(pipe, mediation_config=cfg, sem_fit_func=_mock_sem("full"))
+    second = run_mediation_analysis_for_pipe(pipe, mediation_config=cfg, sem_fit_func=_mock_sem("partial"))
+    assert first["output_path"] != second["output_path"]
+    assert "full_mediation" in (tmp_path / "mediation" / "mediation_results.json").read_text()
+
+
+def test_incomparable_sample_counts_skip_selection():
+    comparison = compare_mediation_models({
+        "direct_only": {"fit_measures": {"bic": 5}, "n_samples": 95},
+        "full_mediation": {"fit_measures": {"bic": 25}, "n_samples": 100},
+        "partial_mediation": {"fit_measures": {"bic": 20}, "n_samples": 100},
+    })
+    assert not comparison["eligible"]
+    assert comparison["selected_best_model"] is None
+    assert comparison["partial_vs_direct"]["delta"] is None

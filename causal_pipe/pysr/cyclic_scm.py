@@ -15,6 +15,10 @@ from causal_pipe.pysr.pysr_utilities import PySRFitterType, PySRFitterOutput
 from causal_pipe.utilities.utilities import dump_json_to
 
 
+class SimulationError(RuntimeError):
+    """The candidate mechanism cannot produce a finite converged sample."""
+
+
 class CyclicSCMSimulator:
     """Simulate nonlinear cyclic structural causal models and compute fit diagnostics."""
 
@@ -34,7 +38,7 @@ class CyclicSCMSimulator:
             structural_equations, self.columns
         )
         self.components = self._build_components(undirected_graph, self.columns)
-        self.out_dir = out_dir
+        self.out_dir = out_dir or "."
         if out_dir:
             os.makedirs(self.out_dir, exist_ok=True)
 
@@ -51,13 +55,12 @@ class CyclicSCMSimulator:
             parents = info.get("parents", [])
             if not set(parents).issubset(columns):
                 raise ValueError(f"Parents of {var} not in dataset columns")
-            eq_str = info.get("equation") or info.get("sympy_format")
-            expr = sympify(eq_str)
+            eq_str = info.get("equation", info.get("sympy_format"))
+            expr = sympify(eq_str, locals={name: sp.Symbol(name) for name in columns})
 
-            # Drop unknown symbols → 1.0
             bad = {s for s in expr.free_symbols if str(s) not in columns}
             if bad:
-                expr = expr.subs({s: 1.0 for s in bad})
+                raise ValueError(f"Unknown symbols in {var}: {bad}")
 
             pow_fn = sp.Function("pow")
             expr = expr.replace(Pow, lambda b, e: pow_fn(b, e))
@@ -75,7 +78,8 @@ class CyclicSCMSimulator:
             else:
                 # constant mechanism; evaluate once, guard, and close over the float
                 c = _safe_call(func, [])
-                c = 0.0 if not np.isfinite(c) else float(c)
+                if not np.isfinite(c):
+                    raise ValueError(f"Invalid constant equation for {var}")
                 def fi_const(_vals, c=c):
                     return c
                 fi_map[var] = fi_const
@@ -108,7 +112,7 @@ class CyclicSCMSimulator:
                 visited.add(u)
                 comp.append(u)
                 stack.extend(
-                    [v for v in adjacency.get(u, set()) if v not in visited]
+                    sorted(v for v in adjacency.get(u, set()) if v not in visited)
                 )
             components.append(comp)
         return components
@@ -126,11 +130,8 @@ class CyclicSCMSimulator:
                 if not np.isfinite(res):
                     res = np.nan
                 residuals[v].append(res)
-        centered = {v: np.asarray(vals, float) for v, vals in residuals.items()}
-        for v, arr in centered.items():
-            mu = np.nanmean(arr)
-            arr -= mu
-            centered[v] = arr
+        if not all(np.isfinite(values).all() for values in residuals.values()):
+            raise SimulationError("Nonfinite structural residuals")
         Omega: Dict[Tuple[str, ...], np.ndarray] = {}
         resid_rows: Dict[Tuple[str, ...], np.ndarray] = {}
         for comp in self.components:
@@ -177,21 +178,28 @@ class CyclicSCMSimulator:
         tol: float,
         max_iter: int,
     ) -> Tuple[Dict[str, float], bool, int]:
+        if not 0 < alpha <= 1 or tol <= 0 or max_iter <= 0:
+            raise ValueError("Require 0 < alpha <= 1, tol > 0 and max_iter > 0")
         x = dict(x_init)
-        for it in range(max_iter):
+
+        def target(v):
+            value = fi_map[v]({p: x[p] for p in parents_of[v]})
+            if not np.isfinite(value) or abs(value) >= _CLIP_OUT:
+                return np.nan
+            return value + eps_draw[v]
+
+        for it in range(1, max_iter + 1):
             max_delta = 0.0
             for v in comp:
-                pa_vals = {p: x[p] for p in parents_of[v]}
-                target = fi_map[v](pa_vals)
-                if not np.isfinite(target):
-                    target = x[v]  # no update if invalid
-                xn = (1 - alpha) * x[v] + alpha * target
-                if not np.isfinite(xn):
-                    xn = x[v]
-                x[v] = float(np.clip(xn, -_CLIP_OUT, _CLIP_OUT))
-
-            if max_delta < tol:
-                return x, True, it + 1
+                value = target(v)
+                if not np.isfinite(value) or abs(value) >= _CLIP_OUT:
+                    return x, False, it
+                delta = alpha * (value - x[v])
+                x[v] += delta
+                max_delta = max(max_delta, abs(delta))
+            # Damping alone can make a step tiny far from a fixed point.
+            if max_delta <= tol and all(abs(target(v) - x[v]) <= tol for v in comp):
+                return x, True, it
         return x, False, max_iter
 
     def simulate(
@@ -207,6 +215,8 @@ class CyclicSCMSimulator:
         restarts: int = 2,
         standardized_init: bool = False,
     ) -> Tuple[np.ndarray, Dict[str, float]]:
+        if noise_kind not in {"gaussian", "bootstrap"} or restarts < 0:
+            raise ValueError("Invalid noise kind or negative restart count")
         rng = np.random.default_rng(self.seed)
         n = len(df)
         p = len(self.columns)
@@ -255,16 +265,16 @@ class CyclicSCMSimulator:
                         tol=tol,
                         max_iter=max_iter,
                     )
+                    total_iters += iters
                     if ok:
                         break
                     alpha_local *= 0.5
-                row_vals.update(sol)
+                row_vals.update(sol if ok else {v: np.nan for v in comp})
                 total_calls += 1
-                total_iters += iters
                 total_restarts += attempt
                 if not ok:
                     failures += 1
-            prev = row_vals
+            prev = {v: val if np.isfinite(val) else mu[v] for v, val in row_vals.items()}
             sim_data[i, :] = [row_vals[v] for v in self.columns]
         nonconv_rate = failures / total_calls if total_calls else 0.0
         avg_iters = total_iters / total_calls if total_calls else 0.0
@@ -437,6 +447,8 @@ def fit_simulate_and_score(
         restarts=sim_cfg.restarts,
         standardized_init=sim_cfg.standardized_init,
     )
+    if solver_stats["nonconvergence_rate"] or not np.isfinite(sim_data).all():
+        raise SimulationError("Cannot rank a graph with nonconverged simulations")
     diagnostics = simulator.compute_fit_measures(df, sim_data, residuals, solver_stats)
 
     # Scores
@@ -444,6 +456,8 @@ def fit_simulate_and_score(
     X = df.values.astype(float, copy=False)
     mmd2 = mmd2_unbiased(X, sim_data.astype(float, copy=False))
 
+    if not np.isfinite([pll, mmd2]).all():
+        raise SimulationError("Nonfinite simulation score")
     diagnostics["pseudolikelihood"] = float(pll)
     diagnostics["mmd_squared"] = float(mmd2)
 

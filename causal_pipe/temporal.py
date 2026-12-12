@@ -6,6 +6,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 
@@ -25,6 +26,7 @@ class TemporalPreprocessResult:
     bootstrap_unit: str
     bootstrap_cluster_labels: Optional[List[Any]]
     bootstrap_block_length: Optional[int]
+    row_keys: pd.DataFrame
 
 
 def _all_variable_names(variable_types: Any) -> List[str]:
@@ -120,6 +122,8 @@ def expand_temporal_data(
 
     time_col = temporal_config.time_col
     id_col = temporal_config.id_col
+    if time_col == id_col:
+        raise ValueError("time_col and id_col must be distinct")
     if time_col not in df.columns:
         raise ValueError(f"Temporal time_col '{time_col}' not found in data")
     if id_col is not None and id_col not in df.columns:
@@ -163,6 +167,10 @@ def expand_temporal_data(
         )
 
     sort_cols = [time_col] if id_col is None else [id_col, time_col]
+    if df[sort_cols].isna().any().any() or df.duplicated(sort_cols).any():
+        raise ValueError("Temporal subject/time keys must be nonmissing and unique")
+    if temporal_config.force_autoregressive_edges and 1 not in temporal_config.lags:
+        raise ValueError("Forced autoregression requires lag 1")
     working = df.sort_values(sort_cols).copy()
     working = working.reset_index(drop=True)
 
@@ -183,7 +191,6 @@ def expand_temporal_data(
 
     lagged = pd.DataFrame(index=working.index)
     lagged_column_map: Dict[str, Dict[str, str]] = {}
-    lag_columns: List[str] = []
     expanded_types = {"continuous": [], "ordinal": [], "nominal": []}
 
     groupby_obj = value_source.groupby(working[id_col], sort=False) if id_col else None
@@ -199,7 +206,6 @@ def expand_temporal_data(
                 lagged[l_name] = value_source[variable].shift(lag).values
             else:
                 lagged[l_name] = groupby_obj[variable].shift(lag).values
-            lag_columns.append(l_name)
             expanded_types[bucket].append(l_name)
             lagged_column_map[variable][f"lag{lag}"] = l_name
 
@@ -211,7 +217,11 @@ def expand_temporal_data(
 
     before_drop = len(lagged)
     if temporal_config.drop_rows_with_incomplete_lags:
-        lagged = lagged.dropna(subset=lag_columns).copy()
+        # Unavailable history is structural. Missing observations should
+        # still go through the configured drop/impute policy.
+        position = (working.groupby(id_col, sort=False).cumcount() if id_col
+                    else pd.Series(working.index))
+        lagged = lagged.loc[position >= max(temporal_config.lags)].copy()
     dropped_rows = before_drop - len(lagged)
 
     cluster_labels = None
@@ -225,7 +235,13 @@ def expand_temporal_data(
     if bootstrap_unit == "cluster" and id_col is None:
         raise ValueError("Temporal cluster bootstrap requires id_col")
 
-    block_length = max(temporal_config.lags) + 1 if bootstrap_unit == "block" else None
+    if bootstrap_unit == "block" and id_col:
+        raise ValueError("Use cluster bootstrap for panels, blocks require a single series")
+    block_length = None
+    if bootstrap_unit == "block":
+        block_length = getattr(temporal_config, "block_length", None) or max(temporal_config.lags) + 1
+    keys = working.loc[lagged.index, sort_cols].copy()
+    keys["__source_position"] = lagged.index
     lagged = lagged.reset_index(drop=True)
 
     constraints = build_temporal_constraints(
@@ -272,7 +288,50 @@ def expand_temporal_data(
         bootstrap_unit=bootstrap_unit,
         bootstrap_cluster_labels=cluster_labels,
         bootstrap_block_length=block_length,
+        row_keys=keys.reset_index(drop=True),
     )
+
+
+def temporal_sampling_frame(result, retained, standardize):
+    """Use final row positions for all resampling, without exposing IDs to SEM."""
+    keys = result.row_keys.loc[retained.index]
+    metadata = result.metadata
+    subject = metadata["id_col"]
+    times = keys[metadata["time_col"]]
+    labels = keys[subject].tolist() if subject else None
+    metadata.update(
+        n_analysis_rows=len(keys), dropped_rows=metadata["n_original_rows"] - len(keys),
+        analysis_columns=list(retained), subject_count=keys[subject].nunique() if subject else None,
+        time_min=_json_safe_scalar(times.min()), time_max=_json_safe_scalar(times.max()),
+    )
+    if result.bootstrap_unit == "block":
+        if keys["__source_position"].diff().gt(1).any():
+            raise ValueError("Block resampling requires contiguous retained observations")
+        if pd.api.types.is_numeric_dtype(times) or pd.api.types.is_datetime64_any_dtype(times):
+            diffs = times.diff().dropna()
+            if len(diffs) and not np.allclose(diffs.astype(float), float(diffs.astype(float).iloc[0])):
+                raise ValueError("Irregular time grid: regularize before block resampling")
+    return dict(unit=result.bootstrap_unit, labels=labels,
+                block_length=result.bootstrap_block_length, standardize=standardize)
+
+
+def sample_indices(n, rng, *, unit, labels=None, block_length=None):
+    """Draw whole subject histories or contiguous windows of pre-lagged rows."""
+    if unit == "cluster":
+        if labels is None or len(labels) != n:
+            raise ValueError("cluster_labels length must match data rows")
+        groups = list(pd.Series(labels).groupby(pd.Series(labels), sort=False).indices.values())
+        if len(groups) < 2:
+            raise ValueError("Cluster bootstrap requires at least two subjects")
+        draws = rng.integers(len(groups), size=len(groups))
+        return np.concatenate([groups[i] for i in draws])
+    if unit == "block":
+        size = block_length or 2
+        if not 1 < size < n:
+            raise ValueError("Block length must be at least two and smaller than the sample")
+        starts = rng.integers(n-size+1, size=(n+size-1)//size)
+        return (starts[:, None] + np.arange(size)).ravel()[:n]
+    raise ValueError(f"Unsupported temporal unit: {unit}")
 
 
 def _json_safe_scalar(value: Any) -> Any:
@@ -314,7 +373,8 @@ def merge_temporal_background_knowledge(
         _add_constraint(knowledge, "forbidden", source, target, node_lookup)
 
     for source, target in constraints.get("required", []):
-        if _is_forbidden(knowledge, source, target, node_lookup):
+        if (_is_forbidden(knowledge, source, target, node_lookup)
+                or _is_required(knowledge, target, source, node_lookup)):
             conflicts.append(
                 {"type": "required_skipped_forbidden_exists", "source": source, "target": target}
             )
@@ -329,10 +389,7 @@ def clone_background_knowledge(knowledge: Any) -> Any:
 
     if knowledge is None:
         return None
-    try:
-        return copy.deepcopy(knowledge)
-    except Exception:
-        return knowledge
+    return copy.deepcopy(knowledge)
 
 
 def _add_constraint(
